@@ -244,7 +244,7 @@ def clear_read_write_caches():
     cached = (
         read_write.get_possible_files,
         read_write.get_files,
-        read_write.get_n_events,
+        read_write._get_event_idxs,
     )
     for fn in cached:
         fn.cache_clear()

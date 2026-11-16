@@ -106,92 +106,138 @@ class TestGetFiles:
 
 
 # --------------------------------------------------------------------------- #
-# get_n_events
+# get_event_idxs
 # --------------------------------------------------------------------------- #
-class TestGetNEvents:
-    def test_single_file_returns_a_scalar(self, tmp_path):
-        make_padded_file(tmp_path / "data_0.h5", n_events=7)
-
-        n = read_write.get_n_events(
-            str(tmp_path / "data_{}.h5"), 0, 1, "padded", "events"
+class TestGetEventIdxs:
+    @staticmethod
+    def event_idxs(tmp_path, start, end, points_key="events", pdg_key=None, pdgs=(22,)):
+        return read_write.get_event_idxs(
+            str(tmp_path / "data_{}.h5"),
+            start,
+            end,
+            "padded",
+            pdg_key,
+            pdgs,
+            points_key,
         )
 
-        assert np.ndim(n) == 0
-        assert n == 7
-
-    def test_several_files_return_one_count_each(self, tmp_path):
+    def test_one_count_and_one_index_array_per_file(self, tmp_path):
         for i, n in enumerate([4, 6, 5]):
             make_padded_file(tmp_path / f"data_{i}.h5", n_events=n)
 
-        n = read_write.get_n_events(
-            str(tmp_path / "data_{}.h5"), 0, 3, "padded", "events"
-        )
+        n_events, idxs = self.event_idxs(tmp_path, 0, 3)
 
-        assert list(n) == [4, 6, 5]
+        assert n_events == [4, 6, 5]
+        assert len(idxs) == 3
+        for n, idx in zip(n_events, idxs):
+            np.testing.assert_array_equal(idx, np.arange(n))
+
+    def test_a_single_file_still_gives_lists(self, tmp_path):
+        make_padded_file(tmp_path / "data_0.h5", n_events=7)
+
+        n_events, idxs = self.event_idxs(tmp_path, 0, 1)
+
+        assert n_events == [7]
+        np.testing.assert_array_equal(idxs[0], np.arange(7))
 
     def test_rolled_axes_still_report_the_event_count(self, tmp_path):
         # on disk this is (n_events, n_features, n_points); the count is taken
         # from shape[-3], which is the event axis either way
         make_padded_file(tmp_path / "data_0.h5", n_events=7, roll_axis=True)
 
-        n = read_write.get_n_events(
-            str(tmp_path / "data_{}.h5"), 0, 1, "padded", "events"
-        )
+        n_events, _ = self.event_idxs(tmp_path, 0, 1)
 
-        assert n == 7
+        assert n_events == [7]
 
     def test_honours_the_points_key(self, tmp_path):
         make_padded_file(tmp_path / "data_0.h5", n_events=7, points_key="showers")
 
-        n = read_write.get_n_events(
-            str(tmp_path / "data_{}.h5"), 0, 1, "padded", "showers"
-        )
+        n_events, _ = self.event_idxs(tmp_path, 0, 1, points_key="showers")
 
-        assert n == 7
+        assert n_events == [7]
 
     def test_only_the_requested_range_is_opened(self, tmp_path):
         for i, n in enumerate([4, 6, 5]):
             make_padded_file(tmp_path / f"data_{i}.h5", n_events=n)
 
-        n = read_write.get_n_events(
-            str(tmp_path / "data_{}.h5"), 1, 3, "padded", "events"
-        )
+        n_events, _ = self.event_idxs(tmp_path, 1, 3)
 
-        assert list(n) == [6, 5]
+        assert n_events == [6, 5]
 
-    def test_zero_sized_files_are_skipped(self, tmp_path):
+    def test_empty_files_keep_their_place_with_a_zero(self, tmp_path):
         make_empty_padded_file(tmp_path / "data_0.h5")
         make_padded_file(tmp_path / "data_1.h5", n_events=5)
 
-        n = read_write.get_n_events(
-            str(tmp_path / "data_{}.h5"), 0, 2, "padded", "events"
+        n_events, idxs = self.event_idxs(tmp_path, 0, 2)
+
+        assert n_events == [0, 5]
+        assert len(idxs[0]) == 0
+
+    def test_the_pdg_key_filters_the_events(self, tmp_path):
+        pdgs = [22, 11, 22, -11, 211, 22]
+        make_padded_file(tmp_path / "data_0.h5", n_events=6, pdgs=pdgs)
+
+        n_events, idxs = self.event_idxs(tmp_path, 0, 1, pdg_key="pdg", pdgs=(22,))
+
+        assert n_events == [3]
+        np.testing.assert_array_equal(idxs[0], [0, 2, 5])
+
+    def test_several_pdgs_may_be_kept(self, tmp_path):
+        pdgs = [22, 11, 22, -11, 211, 22]
+        make_padded_file(tmp_path / "data_0.h5", n_events=6, pdgs=pdgs)
+
+        n_events, idxs = self.event_idxs(
+            tmp_path, 0, 1, pdg_key="pdg", pdgs=(-11, 11)
         )
 
-        # Only one non-empty file, so the "< 2" branch collapses the list to a
-        # scalar even though two files were requested.  read_raw_regaxes then
-        # does ``n_events[i]`` on it -- worth knowing about before it bites.
-        assert np.ndim(n) == 0
-        assert n == 5
+        assert n_events == [2]
+        np.testing.assert_array_equal(idxs[0], [1, 3])
+
+    def test_a_list_of_pdgs_is_accepted(self, tmp_path):
+        # lru_cache needs hashable arguments; the public wrapper converts
+        make_padded_file(tmp_path / "data_0.h5", n_events=4, pdgs=[22, 11, 22, 11])
+
+        n_events, _ = self.event_idxs(tmp_path, 0, 1, pdg_key="pdg", pdgs=[11])
+
+        assert n_events == [2]
+
+    def test_without_a_pdg_key_the_pdgs_are_ignored(self, tmp_path):
+        make_padded_file(tmp_path / "data_0.h5", n_events=4, pdgs=[22, 11, 22, 11])
+
+        n_events, _ = self.event_idxs(tmp_path, 0, 1, pdg_key=None, pdgs=(11,))
+
+        assert n_events == [4]
+
+    def test_result_is_cached(self, tmp_path):
+        make_padded_file(tmp_path / "data_0.h5", n_events=4)
+        first = self.event_idxs(tmp_path, 0, 1)
+
+        make_padded_file(tmp_path / "data_0.h5", n_events=9)
+        second = self.event_idxs(tmp_path, 0, 1)
+
+        assert first is second, "lru_cache means a rewritten file is not re-read"
 
 
 # --------------------------------------------------------------------------- #
-# n_events_in_part
+# event_idxs_in_part
 # --------------------------------------------------------------------------- #
-class TestNEventsInPart:
+class TestEventIdxsInPart:
     def test_forwards_the_right_config_entries(self, mocker, tmp_path):
-        get_n_events = mocker.patch(
-            "src.data.read_write.get_n_events", return_value=42
+        get_event_idxs = mocker.patch(
+            "src.data.read_write.get_event_idxs", return_value=([42], ["idxs"])
         )
         config = base_config(str(tmp_path / "data_{}.h5"))
 
-        result = read_write.n_events_in_part(config, "val")
+        result = read_write.event_idxs_in_part(config, "val")
 
-        assert result == 42
-        get_n_events.assert_called_once_with(
+        assert result == ([42], ["idxs"])
+        get_event_idxs.assert_called_once_with(
             config["data"]["dataset_path"],
             config["data"]["val_range_start"],
             config["data"]["val_range_end"],
             config["data"]["format"],
+            config["data"]["incident_pdg_key"],
+            config["simulate_pdgs"],
             config["data"]["points_key"],
         )
 
@@ -202,13 +248,52 @@ class TestNEventsInPart:
         config = base_config(str(tmp_path / "data_{}.h5"))
         config["data"]["train_range_end"] = 3
 
-        expected = {"train": 15, "val": 6, "test": 4}[part]
-        assert np.sum(read_write.n_events_in_part(config, part)) == expected
+        n_events, idxs = read_write.event_idxs_in_part(config, part)
+
+        expected = {"train": [4, 6, 5], "val": [6], "test": [4]}[part]
+        assert n_events == expected
+        assert [len(idx) for idx in idxs] == expected
+
+    def test_simulate_pdgs_select_the_events(self, tmp_path):
+        make_padded_file(
+            tmp_path / "data_0.h5", n_events=6, pdgs=[22, 11, 22, -11, 211, 22]
+        )
+        config = base_config(str(tmp_path / "data_{}.h5"))
+        config["data"]["incident_pdg_key"] = "pdg"
+        config["simulate_pdgs"] = [-11, 11]
+
+        n_events, idxs = read_write.event_idxs_in_part(config, "test")
+
+        assert n_events == [2]
+        np.testing.assert_array_equal(idxs[0], [1, 3])
 
     def test_unknown_part(self, tmp_path):
         config = base_config(str(tmp_path / "data_{}.h5"))
         with pytest.raises(KeyError):
-            read_write.n_events_in_part(config, "validation")
+            read_write.event_idxs_in_part(config, "validation")
+
+
+# --------------------------------------------------------------------------- #
+# get_per_event_length
+# --------------------------------------------------------------------------- #
+class TestGetPerEventLength:
+    def test_width_of_each_column_as_stored(self, tmp_path):
+        for i in range(3):
+            make_padded_file(tmp_path / f"data_{i}.h5", n_events=4)
+        config = base_config(str(tmp_path / "data_{}.h5"))
+
+        lengths = read_write.get_per_event_length(
+            config, ["energy", "p_norm_local", "pdg"]
+        )
+
+        assert lengths == {"energy": 1, "p_norm_local": 3, "pdg": 1}
+
+    def test_a_trailing_axis_does_not_change_the_width(self, tmp_path):
+        for i in range(3):
+            make_padded_file(tmp_path / f"data_{i}.h5", n_events=4, energy_ndim=2)
+        config = base_config(str(tmp_path / "data_{}.h5"))
+
+        assert read_write.get_per_event_length(config, ["energy"]) == {"energy": 1}
 
 
 # --------------------------------------------------------------------------- #

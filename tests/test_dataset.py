@@ -292,33 +292,29 @@ class TestChooseIdxs:
 
 
 # --------------------------------------------------------------------------- #
-# AbstractBase.pdgs_to_onehot
+# pdgs_to_onehot
 # --------------------------------------------------------------------------- #
 class TestPdgsToOnehot:
-    def test_one_column_per_simulated_pdg_in_config_order(self):
-        stub = Stub(pdg_onehot_order=(-11, 11, 22))
+    ORDER = np.array([-11, 11, 22])
 
-        onehot = stub.pdgs_to_onehot(np.array([22, -11, 11]))
+    def test_one_column_per_simulated_pdg_in_config_order(self):
+        onehot = dataset.pdgs_to_onehot(self.ORDER, np.array([22, -11, 11]))
 
         np.testing.assert_array_equal(onehot, [[0, 0, 1], [1, 0, 0], [0, 1, 0]])
 
     def test_a_single_class_gives_a_single_column(self):
-        stub = Stub(pdg_onehot_order=(22,))
-
-        onehot = stub.pdgs_to_onehot(np.array([22, 22]))
+        onehot = dataset.pdgs_to_onehot(np.array([22]), np.array([22, 22]))
 
         assert onehot.shape == (2, 1)
         np.testing.assert_array_equal(onehot, [[1], [1]])
 
     def test_the_encoding_is_integer(self):
-        stub = Stub(pdg_onehot_order=(-11, 11, 22))
+        assert dataset.pdgs_to_onehot(self.ORDER, np.array([11])).dtype == int
 
-        assert stub.pdgs_to_onehot(np.array([11])).dtype == int
-
-    def test_a_plain_list_is_accepted(self):
-        stub = Stub(pdg_onehot_order=(-11, 11, 22))
-
-        np.testing.assert_array_equal(stub.pdgs_to_onehot([11]), [[0, 1, 0]])
+    def test_a_plain_list_of_pdgs_is_accepted(self):
+        np.testing.assert_array_equal(
+            dataset.pdgs_to_onehot(self.ORDER, [11]), [[0, 1, 0]]
+        )
 
     def test_an_unlisted_pdg_encodes_as_all_zeros(self):
         """No column matches, so the row is all zeros rather than an error.
@@ -327,9 +323,7 @@ class TestPdgsToOnehot:
         runs, so batches never contain one -- but the encoder itself would let
         a zero row through silently.
         """
-        stub = Stub(pdg_onehot_order=(-11, 11, 22))
-
-        onehot = stub.pdgs_to_onehot(np.array([211]))
+        onehot = dataset.pdgs_to_onehot(self.ORDER, np.array([211]))
 
         np.testing.assert_array_equal(onehot, [[0, 0, 0]])
 
@@ -340,9 +334,7 @@ class TestPdgsToOnehot:
         ``ShowerDataDataset.__getitem__`` feeds it exactly this shape and
         relies on its own ``squeeze()`` to flatten the result back down.
         """
-        stub = Stub(pdg_onehot_order=(-11, 11, 22))
-
-        onehot = stub.pdgs_to_onehot(np.array([[22], [11]]))
+        onehot = dataset.pdgs_to_onehot(self.ORDER, np.array([[22], [11]]))
 
         assert onehot.shape == (2, 1, 3)
         np.testing.assert_array_equal(onehot.squeeze(), [[0, 0, 1], [0, 1, 0]])

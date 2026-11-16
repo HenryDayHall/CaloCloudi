@@ -49,7 +49,7 @@ hcal — a stack small enough to read but which still exercises the split. The
 test that passes has read from the section it meant to.
 
 An autouse fixture clears the `lru_cache` on `get_possible_files`, `get_files`
-and `get_n_events` around every test. Without it results leak between tests.
+and `_get_event_idxs` around every test. Without it results leak between tests.
 
 ## Behaviour these tests pin down
 
@@ -74,7 +74,6 @@ that looks unintended. Worth a look before changing the code:
 | `_event_processing` | `config["data"]["padding"]` is trusted, not verified. Naming the wrong end returns batches of pure padding, with no warning. `ShowerDataDataset` never consults it at all — even a bogus value builds. |
 | `_get_prior_event_axes` | A `cond_features` entry whose `*_key` is `None` stays in `keys_to_include` but is dropped here, so `__getitem__` raises `KeyError`. |
 | `fuzz_parallel`, `fuzz_perpendicular` | Neither consults the energy column when moving points, so zero-energy padding is displaced too. `fuzz_perpendicular` builds a `done` mask and never reads it. |
-| `get_n_events` | Returns a scalar for one file and a list for several. If some files are empty, several files can still yield a scalar, which `read_raw_regaxes` then indexes with `n_events[i]`. |
 | `get_possible_files` | `sorted()` is lexicographic, so with 10+ files `data_10.h5` lands between `data_1.h5` and `data_2.h5` and the train/val/test ranges no longer match the file numbers. |
 | `_read_padded` | Files with no selected events are still sliced with an empty index array (`test_selection_confined_to_one_of_several_files`). |
 | `floors_ceilings` | Raises `TypeError` on a plain list, so callers must wrap `layer_bottom_pos` in `np.array` first. Every caller in `detector_map` now does. |
