@@ -21,7 +21,7 @@ k_diffusion = pytest.importorskip("k_diffusion")
 
 from src import diffusion  # noqa: E402
 
-from conftest import base_config  # noqa: E402
+from conftest import add_diffusion_entries, base_config  # noqa: E402
 
 
 # config string -> attribute of k_diffusion.sampling it dispatches to
@@ -45,22 +45,7 @@ def diffusion_config():
     ``diffusion_pointwise_hidden_l1`` is set to 8, which chains the whole net
     down to a few thousand parameters.
     """
-    config = base_config("unused")
-    config["sampler"] = "heun"
-    config["num_steps"] = 4
-    config["model"].update(
-        {
-            "logarithmic_point_energy": True,
-            "sigma_min": 0.002,
-            "sigma_max": 80.0,
-            "rho": 7.0,
-            "s_churn": 0.0,
-            "s_noise": 1.0,
-            "diffusion_pointwise_hidden_l1": 8,
-        }
-    )
-    config["training"].update({"sigma_data": 0.5, "diffusion_loss": "l2"})
-    return config
+    return add_diffusion_entries(base_config("unused"))
 
 
 class RecordingInner(torch.nn.Module):

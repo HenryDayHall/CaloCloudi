@@ -28,6 +28,9 @@ def emd(reference, predicted):
 class ReferenceBase:
     # subclasses should change this
     save_prefix = None
+    # subclasses should raise this when what they calculate changes, so that a
+    # reference cached by older code is recalculated rather than reused
+    cache_version = 1
     # subclasses should implement calculate_reference
 
     def __init__(
@@ -66,6 +69,8 @@ class ReferenceBase:
             file_name += "".join(p for p in picky if p.isalnum())
         else:
             file_name += "_NoPick"
+        if self.cache_version > 1:
+            file_name += f"_v{self.cache_version}"
         file_name += ".npz"
         path = os.path.join(precalc_dir, file_name)
         return path
@@ -483,6 +488,37 @@ def target_to_physical(points, config):
     return physical_points, point_layer_ids
 
 
+def shower_axis_directions(config, cond):
+    """
+    Incident direction of each event, in detector coordinates.
+
+    The conditioning holds the direction in the coordinates of the data, where
+    z runs into the calorimeter. In the detector that axis is y, the x of the
+    data runs along z and its y along x, see ``inference.unshift_points``.
+
+    Parameters
+    ----------
+    config : dict
+        Configuration naming the conditioning features.
+    cond : np.ndarray
+        Array of shape ``[n_events, cond_dim]`` as returned by
+        ``Sampler.get_cond``.
+
+    Returns
+    -------
+    np.ndarray
+        Array of shape ``[n_events, 3]`` with features x, y, z.
+    """
+    direction_range = inference.cond_feature_range(config, "incident_direction")
+    if direction_range is None:
+        raise ValueError(
+            "The radial observables need incident_direction among "
+            "config['model']['cond_features']"
+        )
+    start, end = direction_range
+    return cond[:, start:end][:, [1, 2, 0]]
+
+
 class SingularsMixin:
     def calculate_singulars(self, cond, cells):
         singulars = self._calculate_singulars(cond, cells)
@@ -507,7 +543,7 @@ class SingularsMixin:
 
     def _calculate_singulars(self, cond, cells):
         singulars = {}
-        directions = cond[:, [2, 0, 1]]
+        directions = shower_axis_directions(self.config, cond)
         singulars["cond"] = cond
         singulars["pca"] = pca(cells)
         singulars["pca_top4"] = pca(cells, energy_fraction=0.04)
@@ -515,16 +551,27 @@ class SingularsMixin:
         cell_energy_counts, cell_energy_edges = cell_energies(cells)
         singulars["cell_energies"] = cell_energy_counts
         singulars["cell_energies_edges"] = cell_energy_edges
-        radial_energy_counts, radial_energy_edges = radial_energy(cells, directions)
+        singulars["layer_energies"] = layer_energies(cells, self.config)
+        singulars["event_occupancies"] = event_occupancies(cells)
+        singulars["layer_occupancies"] = layer_occupancies(cells, self.config)
+
+        # The radial distances are taken from a line through the origin, and
+        # the showers enter at the front face of the calorimeter, so that is
+        # where the origin has to be.
+        floored_cells = np.copy(cells)
+        floored_cells[:, :, 1] -= self.config["detector"]["layer_bottom_pos"][0]
+        del cells
+        radial_energy_counts, radial_energy_edges = radial_energy(
+            floored_cells, directions
+        )
         assert radial_energy_counts.shape[1] == radial_energy_edges.shape[0] - 1
         singulars["radial_energy"] = radial_energy_counts
         singulars["radial_energy_edges"] = radial_energy_edges
-        singulars["layer_energies"] = layer_energies(cells, self.config)
-        singulars["event_occupancies"] = event_occupancies(cells)
-        radial_occ_counts, radial_occ_edges = radial_occupancies(cells, directions)
+        radial_occ_counts, radial_occ_edges = radial_occupancies(
+            floored_cells, directions
+        )
         singulars["radial_occupancies"] = radial_occ_counts
         singulars["radial_occupancies_edges"] = radial_occ_edges
-        singulars["layer_occupancies"] = layer_occupancies(cells, self.config)
         return singulars
 
 
@@ -727,6 +774,8 @@ class ReferenceSummary(ReferenceBase, SingularsMixin):
 
     # need this for the ReferenceBase
     save_prefix = "pre"
+    # 2: the radial observables are taken about the shower axis
+    cache_version = 2
 
     # also need to implement calculate_reference
     def calculate_reference(self):
@@ -777,12 +826,13 @@ class ReferenceSummary(ReferenceBase, SingularsMixin):
 
 
 def complete_model(model_path, n_events, **model_summary_kwargs):
+    force = model_summary_kwargs.pop("force", False)
     external_cond = "cond" in model_summary_kwargs
     rescale_energy = model_summary_kwargs.get("rescale_energy", False)
     output_path = ModelSummary.get_output_path_from_model_path(
         model_path, external_cond, rescale_energy
     )
-    if not os.path.exists(output_path):
+    if not os.path.exists(output_path) or force:
         print(f"Summarising to {output_path}")
         ModelSummary.from_model_path(
             model_path, data_part="test", total_size=n_events, **model_summary_kwargs
@@ -795,7 +845,7 @@ def complete_model(model_path, n_events, **model_summary_kwargs):
         output_path = ModelSummary.get_output_path_from_model_path(
             ema_model_path, external_cond, rescale_energy
         )
-        if not os.path.exists(output_path):
+        if not os.path.exists(output_path) or force:
             print(f"Summarising to {output_path}")
             ModelSummary.from_model_path(
                 ema_model_path,

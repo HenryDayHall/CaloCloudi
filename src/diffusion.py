@@ -481,17 +481,17 @@ class PointwiseNet_kDiffusion(Module):
         Args:
             x:  Point clouds at some timestep t, (B, N, d).
             sigma:     Time. (B, ).  --> becomes "sigma" in k-diffusion
-            context:  Shape latents. (B, functional).
+            context:  Shape latents. (B, F).
         """
         batch_size = x.size(0)
         sigma = sigma.view(batch_size, 1, 1)  # (B, 1, 1)
-        context = context.view(batch_size, 1, -1)  # (B, 1, functional)
+        context = context.view(batch_size, 1, -1)  # (B, 1, F)
 
         # formulation from EDM paper / k-diffusion
         c_noise = sigma.log() / 4  # (B, 1, 1)
         time_emb = self.act(self.timestep_embed(c_noise))  # (B, 1, T)
 
-        ctx_emb = torch.cat([time_emb, context], dim=-1)  # (B, 1, functional+T)
+        ctx_emb = torch.cat([time_emb, context], dim=-1)  # (B, 1, F+T)
         # TODO: might want to add additional linear embedding net
         # for context or only cond_feats
 

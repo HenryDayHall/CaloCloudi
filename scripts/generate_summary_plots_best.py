@@ -57,7 +57,11 @@ def search():
         folder = os.path.dirname(ckpt)
         if os.path.exists(os.path.join(folder, "no_summaries")):
             continue
-        model_location = find_best_checkpoint(folder)
+        try:
+            model_location = find_best_checkpoint(folder)
+        except FileNotFoundError:
+            # a run that has not checkpointed or validated yet
+            continue
         summary_location = model_location[:-3] + "_summary.npz"
         if not os.path.exists(summary_location):
             to_do.append(model_location)

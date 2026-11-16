@@ -29,6 +29,54 @@ def evaluating(net):
             net.train()
 
 
+# Widths of the conditioning features as the model sees them.  ``incident_pdg``
+# is one-hot encoded over ``config["simulate_pdgs"]`` (see ``pdgs_to_onehot``),
+# so its width depends on the config and is worked out in ``cond_feature_range``.
+COND_FEATURE_WIDTHS = {
+    "incident_energy": 1,
+    "incident_direction": 3,
+}
+
+
+def cond_feature_range(config, name):
+    """Columns of the conditioning array that hold one conditioning feature.
+
+    The array meant is the one the model is given, with the pdg one-hot
+    encoded, as returned by ``Sampler.get_cond``.
+
+    Parameters
+    ----------
+    config : dict
+    name : str
+        A member of ``config["model"]["cond_features"]``.
+
+    Returns
+    -------
+    (int, int) or None
+        First column and one past the last column, or ``None`` if the feature
+        is not being conditioned on.
+
+    Raises
+    ------
+    NotImplementedError
+        If ``cond_features`` holds a feature of unknown width.
+    """
+    cond_features = list(config["model"]["cond_features"])
+    widths = []
+    for feature in cond_features:
+        if feature == "incident_pdg":
+            widths.append(len(config["simulate_pdgs"]))
+        elif feature in COND_FEATURE_WIDTHS:
+            widths.append(COND_FEATURE_WIDTHS[feature])
+        else:
+            raise NotImplementedError(f"Unknown conditioning feature {feature}")
+    if name not in cond_features:
+        return None
+    position = cond_features.index(name)
+    start = sum(widths[:position])
+    return start, start + widths[position]
+
+
 def get_pdg_col_number(config):
     cond_features = config["model"]["cond_features"]
     if "incident_pdg" not in cond_features:

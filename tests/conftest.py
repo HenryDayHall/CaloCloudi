@@ -237,6 +237,29 @@ def base_config(dataset_path, *, fmt="padded", roll_axis=False, padding="back"):
     return config
 
 
+def add_diffusion_entries(config):
+    """Add the diffusion entries of ``config/default.yaml`` to a ``base_config``.
+
+    ``diffusion_pointwise_hidden_l1`` is set to 8, which chains the whole net
+    down to a few thousand parameters.
+    """
+    config["sampler"] = "heun"
+    config["num_steps"] = 4
+    config["model"].update(
+        {
+            "logarithmic_point_energy": True,
+            "sigma_min": 0.002,
+            "sigma_max": 80.0,
+            "rho": 7.0,
+            "s_churn": 0.0,
+            "s_noise": 1.0,
+            "diffusion_pointwise_hidden_l1": 8,
+        }
+    )
+    config["training"].update({"sigma_data": 0.5, "diffusion_loss": "l2"})
+    return config
+
+
 @pytest.fixture(autouse=True)
 def clear_read_write_caches():
     from src.data import read_write

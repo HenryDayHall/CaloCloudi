@@ -51,6 +51,15 @@ test that passes has read from the section it meant to.
 An autouse fixture clears the `lru_cache` on `get_possible_files`, `get_files`
 and `_get_event_idxs` around every test. Without it results leak between tests.
 
+The evaluation and training code is covered where it runs without a trained
+model. `test_inference.py` and `test_summarise.py` hand-build conditioning
+arrays and cells; the radial observables are checked with cells strung along
+the axis of an inclined shower, which must all land in the innermost bin.
+`test_plotting.py` draws with the `Agg` backend. `test_training_setup.py`
+sets a student run up from a config on disk and a teacher made on the spot,
+using `add_diffusion_entries` from `conftest.py` to shrink the networks the
+same way `test_diffusion.py` does.
+
 ## Behaviour these tests pin down
 
 Tests carrying an explanatory docstring or comment record current behaviour
