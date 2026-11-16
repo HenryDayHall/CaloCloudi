@@ -292,3 +292,22 @@ class TestUnshiftPoints:
 
         with pytest.raises(ValueError, match="incident_direction"):
             inference.unshift_points(physical, layer_ids, np.array([[50.0]]), config)
+
+
+# --------------------------------------------------------------------------- #
+# points_per_layer_from_target
+# --------------------------------------------------------------------------- #
+class TestPointsPerLayerFromTarget:
+    def test_the_energy_is_that_of_the_counted_points(self):
+        config = base_config("unused")
+        target = np.zeros((1, 4, 4))
+        # data layers start at 0, 1 and 2 along z
+        target[0, :, 2] = [0.5, 0.5, 1.5, 2.5]
+        target[0, :, 3] = [1.0, -0.2, 2.0, 3.0]
+
+        points, energy = inference.points_per_layer_from_target(
+            target, config, return_energy=True
+        )
+
+        np.testing.assert_array_equal(points, [[1, 1, 1]])
+        np.testing.assert_allclose(energy, [[1.0, 2.0, 3.0]])

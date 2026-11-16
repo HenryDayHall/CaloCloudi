@@ -255,8 +255,9 @@ def points_per_layer_from_target(data_target, config, return_energy=False):
     for i in range(n_layers):
         points_per_layer[:, i] = np.sum((point_layers == i) & real_points, axis=1)
         if return_energy:
+            # the same points as are counted
             energy_per_layer[:, i] = np.sum(
-                data_target[:, :, 3] * (point_layers == i), axis=1
+                data_target[:, :, 3] * ((point_layers == i) & real_points), axis=1
             )
     if return_energy:
         return points_per_layer, energy_per_layer

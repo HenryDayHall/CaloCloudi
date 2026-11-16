@@ -60,6 +60,13 @@ sets a student run up from a config on disk and a teacher made on the spot,
 using `add_diffusion_entries` from `conftest.py` to shrink the networks the
 same way `test_diffusion.py` does.
 
+`test_unified_sampler.py` fakes PointCountFM, and a diffusion model whose
+points all have positive energy so that counts per layer can be checked
+exactly. Its last test trains and samples a real PointCountFM model; it
+skips itself unless `POINTCOUNTFM_PATH` names a checkout that has
+`src/pcfm_sampler.py`. `test_prepare_pcfm.py` runs
+`scripts/prepare_PCFMtraining.py` on files from `padded_dataset`.
+
 ## Behaviour these tests pin down
 
 Tests carrying an explanatory docstring or comment record current behaviour

@@ -29,6 +29,29 @@ All scripts run from the repository root, e.g. `python3 scripts/train_teacher.py
 - Summarise a model against the test set for the plotting notebooks:
   `python3 scripts/generate_summary.py <model.pt>`.
 
+# Showers from incident particles alone (with PointCountFM)
+
+CaloCloudi needs the number of points and the energy in each layer; normally
+they come from the Geant4 shower being reproduced. To generate from only the
+energy, direction and pdg of the incident particle, they come from a
+[PointCountFM](https://github.com/FLC-QU-hep/PointCountFM) model instead.
+That needs a PointCountFM checkout with the `pcfm_sampler` module and energy
+per layer (the `multi-geometry` branch plus the CaloCloudi integration
+patches).
+
+1. Write its training file from the CaloCloudi dataset; the script prints
+   what goes in the PointCountFM config (`config/calocloudi/scratch.yaml`
+   there is a template):
+   `python3 scripts/prepare_PCFMtraining.py config/<config>.yaml data/pcfm.h5 --sampling-fraction <f>`
+2. Train it in PointCountFM: `python src/trainer.py <pcfm config>.yaml`.
+3. Generate: `export POINTCOUNTFM_PATH=<PointCountFM checkout>`, then
+   `python3 scripts/generate_unified.py <model.pt> <PointCountFM result dir> --n-events 1000 --seed 1`,
+   or summarise against the test set with
+   `python3 scripts/generate_summary_pcfm.py <model.pt> <PointCountFM result dir>`.
+
+From Python, `src.evaluation.unified_sampler.UnifiedSampler` does the same
+(`UnifiedSampler.from_paths(model_path, pcfm_dir).sample(energy, direction, pdg, seed=1)`).
+
 # Tests
 
 `pip install pytest pytest-mock`, then `pytest` from the repository root; see
