@@ -239,10 +239,20 @@ class TestReferenceCachePath:
 
         path = reference.get_output_path()
 
-        name = os.path.basename(path)
-        assert name.startswith("pretest_Total1000")
-        assert "Pick" in name
-        assert name.endswith("_v2.npz")
+        assert os.path.basename(path) == "pretest_Total1000_Pick3-5_v2.npz"
+
+    def test_different_picks_get_different_files(self, tmp_path):
+        """The picked events were run together, so [3, 5] and [35] shared a
+        file."""
+        reference = reference_without_init(
+            summarise.ReferenceSummary, self.config(tmp_path)
+        )
+        reference.pick_events = [3, 5]
+        first = reference.get_output_path()
+        reference.pick_events = [35]
+        second = reference.get_output_path()
+
+        assert first != second
 
 
 # --------------------------------------------------------------------------- #

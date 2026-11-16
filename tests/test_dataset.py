@@ -316,6 +316,12 @@ class TestPdgsToOnehot:
             dataset.pdgs_to_onehot(self.ORDER, [11]), [[0, 1, 0]]
         )
 
+    def test_the_order_may_be_a_list(self):
+        """``config["simulate_pdgs"]`` comes out of the yaml as a list."""
+        np.testing.assert_array_equal(
+            dataset.pdgs_to_onehot([-11, 11, 22], np.array([11])), [[0, 1, 0]]
+        )
+
     def test_an_unlisted_pdg_encodes_as_all_zeros(self):
         """No column matches, so the row is all zeros rather than an error.
 

@@ -6,14 +6,30 @@
 
 This is currently a work in progress.
 
-# installation
+# Installation
 
-Gotta have setuptools==69.0.3
+Either `conda env create -f environment.yml` (see the notes at the top of
+that file), or in a virtual env of Python 3.11
+`pip install -r requirements.txt`. `setuptools==69.0.3` is pinned because
+newer versions lack `pkg_resources`.
 
-# to use
+# Use
 
+All scripts run from the repository root, e.g. `python3 scripts/train_teacher.py ...`
+(set `PYTHONPATH=.` if `src` is not found).
 
-- setup a virtual env, gonna add a requirements.txt, not there yet
-- Adjust the output path in the config file.
-- Try `python3 scripts/train_teacher.py`
-- Sample with `python3 scripts/generate_test_set.py <path to model file` e.g. `python3 scripts/generate_test_set.py /data/dust/user/dayhallh/data/CaloClouds_diffusion/logs/2026_08_05__19_20_26/checkpoints/2026-08-06_11-20-44_model.pt`
+- Adjust `output_path` and the dataset paths in a config under `config/`.
+- Train the diffusion model: `python3 scripts/train_teacher.py config/<config>.yaml`.
+  Passing a `..._model.pt` checkpoint instead of a config resumes that run.
+- Distil it into a one-step consistency model (optional):
+  `python3 scripts/train_student.py config/<config>.yaml <teacher model.pt>`.
+- Sample showers for the test set, conditioned on the per-layer point counts
+  of the real showers: `python3 scripts/generate_test_set.py <model.pt>`.
+  The output lands beside the checkpoint.
+- Summarise a model against the test set for the plotting notebooks:
+  `python3 scripts/generate_summary.py <model.pt>`.
+
+# Tests
+
+`pip install pytest pytest-mock`, then `pytest` from the repository root; see
+`tests/README.md`.

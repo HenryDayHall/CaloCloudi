@@ -2,8 +2,7 @@
 # Conda environment for a k-diffusion / PyTorch project on CUDA 12.6.
 #
 #   conda env create -f environment.yml
-#   conda activate kdiff
-#   python check_env.py
+#   conda activate caloi
 #
 # Design note: conda only provides the Python interpreter and pip. Everything
 # else comes from pip via requirements.txt. This is deliberate — PyTorch

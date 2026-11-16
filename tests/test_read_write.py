@@ -149,6 +149,16 @@ class TestGetEventIdxs:
 
         assert n_events == [7]
 
+    def test_a_leading_axis_on_the_points_is_not_counted(self, tmp_path):
+        # _read_padded indexes the points as [..., events, :, :], so the count
+        # has to come from the same axis for the two to agree
+        with h5py.File(tmp_path / "data_0.h5", "w") as handle:
+            handle.create_dataset("events", data=np.ones((1, 7, 5, 4)))
+
+        n_events, _ = self.event_idxs(tmp_path, 0, 1)
+
+        assert n_events == [7]
+
     def test_honours_the_points_key(self, tmp_path):
         make_padded_file(tmp_path / "data_0.h5", n_events=7, points_key="showers")
 
@@ -172,6 +182,14 @@ class TestGetEventIdxs:
 
         assert n_events == [0, 5]
         assert len(idxs[0]) == 0
+
+    def test_counting_does_not_read_the_points(self, tmp_path, mocker):
+        make_padded_file(tmp_path / "data_0.h5", n_events=7)
+        read = mocker.spy(h5py.Dataset, "__getitem__")
+
+        self.event_idxs(tmp_path, 0, 1)
+
+        assert read.call_count == 0
 
     def test_the_pdg_key_filters_the_events(self, tmp_path):
         pdgs = [22, 11, 22, -11, 211, 22]

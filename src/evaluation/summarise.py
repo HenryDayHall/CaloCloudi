@@ -65,8 +65,8 @@ class ReferenceBase:
         os.makedirs(precalc_dir, exist_ok=True)
         file_name = f"{self.save_prefix}{self.data_part}_Total{int(self.total_size)}"
         if self.pick_events is not None:
-            picky = f"_Pick{self.pick_events}"
-            file_name += "".join(p for p in picky if p.isalnum())
+            # separated, so that events [3, 5] and [35] get different files
+            file_name += "_Pick" + "-".join(str(int(i)) for i in self.pick_events)
         else:
             file_name += "_NoPick"
         if self.cache_version > 1:
@@ -602,8 +602,7 @@ class ModelSummary(SingularsMixin):
         self.rescale_energy = rescale_energy
         # generate these later as needed, or they can be given as arguments to use pcfm
         self._cond = cond
-        if self._cond is not None:
-            self.external_cond = True
+        self.external_cond = cond is not None
         self._points_per_layer = points_per_layer
         if self._points_per_layer is None:
             self._points = None

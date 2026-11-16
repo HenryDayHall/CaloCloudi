@@ -15,7 +15,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from conftest import add_diffusion_entries  # noqa: E402
 
 from src import diffusion  # noqa: E402
-from src.training import student  # noqa: E402
+from src.training import student, teacher  # noqa: E402
 from src.training import utils as training_utils  # noqa: E402
 
 
@@ -33,6 +33,12 @@ def add_training_entries(config, output_path):
             "optimiser": "Adam",
             "optimiser_kwargs": {"lr": 1e-3},
             "cm_random_init": False,
+            "sigma_sample_density": {"type": "lognormal", "mean": -1.2, "std": 1.2},
+            "ema_power": 0.6667,
+            "ema_max_value": 0.9999,
+            "end_epoch": 10,
+            "start_lr_multiplier": 1,
+            "end_lr_multiplier": 0.001,
         }
     )
     return config
@@ -154,3 +160,47 @@ class TestStudentInitFromScratch:
         student.init_from_scratch(run["config_path"], run["teacher_path"])
 
         assert load.call_args.kwargs["map_location"] == "cpu"
+
+
+# --------------------------------------------------------------------------- #
+# teacher.init_from_pretrained
+# --------------------------------------------------------------------------- #
+class TestTeacherResume:
+    def saved_run(self, run):
+        """A teacher run with one checkpoint, as train_teacher.py leaves it."""
+        setup = teacher.init_from_scratch(run["config_path"])
+        logger = setup["logger"]
+        logger.add_step(epoch_number=0)
+        logger.save()
+        logger.checkpoint_model(
+            setup["model"],
+            setup["ema_model"],
+            ema_sched=setup["ema_sched"],
+            optimiser=setup["optimiser"],
+            scheduler=setup["scheduler"],
+        )
+        (model_path,) = [
+            os.path.join(logger.checkpoint_dir, name)
+            for name in os.listdir(logger.checkpoint_dir)
+            if name.endswith("_model.pt") and not name.endswith("_ema_model.pt")
+        ]
+        return setup, model_path
+
+    def test_every_file_is_loaded_onto_the_device_of_the_run(self, run, mocker):
+        """A run checkpointed on a gpu has to resume where there is none."""
+        _, model_path = self.saved_run(run)
+        load = mocker.spy(teacher.torch, "load")
+
+        teacher.init_from_pretrained(model_path)
+
+        assert load.call_count == 5
+        for call in load.call_args_list:
+            assert call.kwargs["map_location"] == "cpu"
+
+    def test_the_weights_come_back(self, run):
+        setup, model_path = self.saved_run(run)
+
+        resumed = teacher.init_from_pretrained(model_path)
+
+        assert_same_weights(resumed["model"], setup["model"].state_dict())
+        assert_same_weights(resumed["ema_model"], setup["ema_model"].state_dict())

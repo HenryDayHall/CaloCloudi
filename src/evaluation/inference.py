@@ -78,18 +78,16 @@ def cond_feature_range(config, name):
 
 
 def get_pdg_col_number(config):
-    cond_features = config["model"]["cond_features"]
-    if "incident_pdg" not in cond_features:
+    """Column of the pdg in a conditioning array that holds it as one column.
+
+    That is the array as read from disk, before ``pdg_to_onehot_in_full_cond``.
+    The features before the pdg are as wide there as after encoding, so this
+    is where the one-hot starts too.
+    """
+    pdg_range = cond_feature_range(config, "incident_pdg")
+    if pdg_range is None:
         return None
-    cond_columns = [config["data"][f"{name}_key"] for name in cond_features]
-    col_lengths = read_write.get_per_event_length(config, cond_columns)
-    col_lengths = [col_lengths[name] for name in cond_columns]
-    pdg_pos = 0
-    for name, length in zip(cond_features, col_lengths):
-        if name == "incident_pdg":
-            break
-        pdg_pos += length
-    return pdg_pos
+    return pdg_range[0]
 
 
 def pdg_to_onehot_in_full_cond(config, cond):
@@ -131,7 +129,8 @@ class Sampler:
         if isinstance(model, str):
             if distilled is None:
                 distilled = model_kind.is_distilled(model)
-            self.model = Diffusion(config, distillation=distilled)
+            self.distilled = bool(distilled)
+            self.model = Diffusion(config, distillation=self.distilled)
             device = config["device"]
             self.model.load_state_dict(torch.load(model, map_location=device))
             # result = self.model.load_state_dict(torch.load(model, map_location=device), strict=False)
@@ -161,6 +160,7 @@ class Sampler:
 
     def update_model(self, model):
         self.model = model
+        self.distilled = bool(getattr(model, "distillation", self.distilled))
         self.model.to(self.config["device"], dtype=self.datatype)
 
     def sample(self, cond, num_points):
@@ -264,22 +264,34 @@ def points_per_layer_from_target(data_target, config, return_energy=False):
 
 
 def sample_to_physical(points, points_per_layer, config):
+    """Place sampled points in the layers of the detector.
+
+    Each event keeps as many points as ``points_per_layer`` asks for in
+    total, dropping the padding rows ``Sampler.sample`` left (all zero) and
+    then the lowest-energy points. The deepest points (largest data z) go to
+    the last layers, filling each layer with its requested number.
+
+    ``points`` is not modified.
+    """
     physical_points = np.zeros_like(points)
     point_layer_ids = -np.ones(points.shape[:2], dtype=int)
 
     total_points_requested = points_per_layer.sum(1)
-    point_energy = points[:, :, 3]
-    order_by_energy = np.argsort(np.argsort(point_energy, axis=1))
+    # padding goes first, then the lowest energies; a kept point may have a
+    # negative energy, which must not make the padding outrank it
+    is_padding = np.all(points == 0, axis=2)
+    removal_key = np.where(is_padding, -np.inf, points[:, :, 3])
+    order_by_energy = np.argsort(np.argsort(removal_key, axis=1, kind="stable"))
     num_to_remove = np.clip(points.shape[1] - total_points_requested, 0, None)
     remove_mask = order_by_energy < num_to_remove[:, None]
 
     physical_points[~remove_mask, 3] = points[~remove_mask, 3]
 
-    beyond_detector = 10 * np.max(points[:, :, 2])
-    points[:, :, 2][remove_mask] = beyond_detector
+    # removed points sort past every kept one
+    heights = np.where(remove_mask, np.inf, points[:, :, 2])
 
     layer_centers = get_layer_centers(config, coordinates="detector")
-    points_by_height = np.argsort(np.argsort(points[:, :, 2], axis=1), axis=1)
+    points_by_height = np.argsort(np.argsort(heights, axis=1, kind="stable"), axis=1)
 
     n_events, n_layers = points_per_layer.shape
     cumulative_points_per_layer = np.concatenate(
@@ -317,6 +329,16 @@ def sample_to_physical(points, points_per_layer, config):
 
 
 def energy_corrections(physical_points, point_layer_ids, energy_per_layer):
+    """Rescale the point energies so each layer sums to ``energy_per_layer``.
+
+    Points with no positive energy are dropped later (``unshift_points``,
+    ``physical_to_cells``), so they are set to zero here and left out of the
+    sums; otherwise the layers would end up above their targets. A layer
+    asked for energy but given no points stays empty.
+    """
+    energy_per_layer = np.asarray(energy_per_layer, dtype=float)
+    not_positive = physical_points[:, :, 3] <= 0
+    physical_points[not_positive, 3] = 0
     prior_energy_per_layer = np.zeros_like(energy_per_layer)
     for i in range(energy_per_layer.shape[1]):
         mask = point_layer_ids == i
@@ -339,9 +361,14 @@ def unshift_points(physical_points, point_layer_ids, cond_data_coords, config):
     n_events = physical_points.shape[0]
     assert cond_data_coords.shape[0] == n_events
     assert point_layer_ids.shape[0] == n_events
-    # cond -> (e, x, y, z) in data
-    # cond -> (e, z, x, y) in physical
-    direction_vectors = cond_data_coords[:, 1:4]
+    # the direction is (x, y, z) in data coordinates, (z, x, y) in physical
+    direction_range = cond_feature_range(config, "incident_direction")
+    if direction_range is None:
+        raise ValueError(
+            "Unshifting needs incident_direction among "
+            "config['model']['cond_features']"
+        )
+    direction_vectors = cond_data_coords[:, direction_range[0] : direction_range[1]]
     normalised_direction_vectors = direction_vectors / np.linalg.norm(
         direction_vectors, axis=1, keepdims=True
     )

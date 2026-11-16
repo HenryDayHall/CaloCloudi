@@ -133,7 +133,11 @@ def _get_event_idxs(
             idxs.append(np.where(np.isin(pdgs, pdgs_to_include))[0])
         else:
             with h5py.File(file_name, "r") as on_disk:
-                idxs.append(np.arange(len(on_disk[fallback_key][:])))
+                # the shape alone, without reading the points; _read_padded
+                # takes events from the third axis from the end
+                shape = on_disk[fallback_key].shape
+                n_in_file = shape[-3] if len(shape) >= 3 else shape[0]
+                idxs.append(np.arange(n_in_file))
         n_events.append(len(idxs[-1]))
     return n_events, idxs
 

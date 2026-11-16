@@ -127,27 +127,37 @@ def init_from_pretrained(model_path):
     for name, function in validation_checker.callables.items():
         logger.add_validation_function(name, function)
 
-    setup_dict["model"].load_state_dict(torch.load(model_path))
+    # checkpoints written on a gpu have to load on whatever this run uses
+    device = config["device"]
+    setup_dict["model"].load_state_dict(torch.load(model_path, map_location=device))
     model_dir, model_base = os.path.split(model_path)
 
     ema_model_path = os.path.join(model_dir, model_base.replace("model", "ema_model"))
-    setup_dict["ema_model"].load_state_dict(torch.load(ema_model_path))
+    setup_dict["ema_model"].load_state_dict(
+        torch.load(ema_model_path, map_location=device)
+    )
     setup_dict["ema_model"].eval().requires_grad_(False)
 
     ema_sched_path = os.path.join(model_dir, model_base.replace("model", "ema_sched"))
-    setup_dict["ema_sched"].load_state_dict(torch.load(ema_sched_path))
+    setup_dict["ema_sched"].load_state_dict(
+        torch.load(ema_sched_path, map_location=device)
+    )
 
     epoch_number = logger.values["epoch_number"][-1]
     optimiser_state_dict_path = os.path.join(
         model_dir, model_base.replace("model", "optimiser")
     )
-    setup_dict["optimiser"].load_state_dict(torch.load(optimiser_state_dict_path))
+    setup_dict["optimiser"].load_state_dict(
+        torch.load(optimiser_state_dict_path, map_location=device)
+    )
 
     scheduler_state_dict_path = os.path.join(
         model_dir, model_base.replace("model", "scheduler")
     )
     scheduler = utils.get_scheduler(config, setup_dict["optimiser"], epoch_number)
-    scheduler.load_state_dict(torch.load(scheduler_state_dict_path))
+    scheduler.load_state_dict(
+        torch.load(scheduler_state_dict_path, map_location=device)
+    )
     setup_dict["logger"] = logger
     setup_dict["scheduler"] = scheduler
     return setup_dict

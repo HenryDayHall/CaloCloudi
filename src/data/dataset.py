@@ -8,6 +8,7 @@ from .read_write import get_files, events_to_local
 
 
 def pdgs_to_onehot(pdg_onehot_order, pdgs):
+    pdg_onehot_order = np.asarray(pdg_onehot_order)
     pdgs = np.asarray(pdgs)
     # (n_pdgs, n_classes) boolean match table
     matches = pdgs[:, np.newaxis] == pdg_onehot_order[np.newaxis, :]
