@@ -270,6 +270,32 @@ class TestSample:
         assert torch.rand(1) == expected_next
         np.testing.assert_array_equal(first["cells"], second["cells"])
 
+    def test_the_two_stages_get_their_own_seeds(self):
+        """Seeded alike, the noise of the first events' point counts would
+        be the noise of their first points."""
+
+        class RecordingDiffusion(PositiveDiffusion):
+            noise = []
+
+            def sample(self, cond, num_points):
+                points = super().sample(cond, num_points)
+                self.noise.append(points)
+                return points
+
+        counts = FakePointCounts()
+        diffusion = RecordingDiffusion()
+        sampler = make(counts, model=diffusion)
+
+        sampler.sample(*particles(2), seed=11)
+
+        pcfm_seed, diffusion_seed = unified_sampler.stage_seeds(11)
+        assert len({11, pcfm_seed, diffusion_seed}) == 3
+        assert counts.calls[0]["seed"] == pcfm_seed
+        generator = torch.Generator().manual_seed(diffusion_seed)
+        expected = torch.randn(diffusion.noise[0].shape, generator=generator)
+        expected[:, :, 3] = expected[:, :, 3].abs() + 0.1
+        assert torch.equal(diffusion.noise[0], expected)
+
     def test_an_event_without_points_has_no_cells(self):
         counts = FakePointCounts(
             draws=[[[0, 0, 0], [1, 0, 1]]], energies=((0.0, 0.0, 0.0),)

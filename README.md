@@ -52,6 +52,53 @@ patches).
 From Python, `src.evaluation.unified_sampler.UnifiedSampler` does the same
 (`UnifiedSampler.from_paths(model_path, pcfm_dir).sample(energy, direction, pdg, seed=1)`).
 
+## Without the repositories: one TorchScript file
+
+Both models, with everything the unified sampler does around them, can be
+exported to one TorchScript `.pt` file. Running it needs only torch: no
+CaloCloudi, PointCountFM or k-diffusion. It can also be loaded from C++ with
+libtorch.
+
+    python3 scripts/export_torchscript.py <model.pt> <PointCountFM result dir> showers.pt \
+        --pcfm-repo <PointCountFM checkout>
+
+The export options are those of `generate_unified.py`. They are frozen into
+the file, together with the weights, the fitted transforms, the noise
+schedule and the cell grid of every layer. The script then loads the file
+back and checks it gives the same showers as `UnifiedSampler` for the same
+seed.
+
+To run it, copy `scripts/run_exported_model.py` next to the `.pt` file
+(it needs torch and numpy, and h5py only to write .h5):
+
+    python3 run_exported_model.py showers.pt --n-events 1000 --energy 10 100 \
+        --direction 0 0 1 --pdg 22 --seed 1 --output showers.npz
+
+or use it directly:
+
+```python
+import torch
+generator = torch.jit.load("showers.pt")  # map_location="cuda" for a gpu
+out = generator(energy, direction, pdg, seed=1)  # tensors [n], [n, 3], [n]
+out["cells"]  # [n, n_cells, 4]: x, y, z, e in detector coordinates, zero padded
+out["points"], out["layers"], out["points_per_layer"], out["energy_per_layer"]
+```
+
+```cpp
+#include <torch/script.h>
+auto generator = torch::jit::load("showers.pt");
+auto out = generator.forward({energy, direction, pdg, /*seed*/ int64_t(1),
+                              /*pcfm_steps*/ int64_t(-1), /*batch_size*/ int64_t(-1)})
+               .toGenericDict();
+torch::Tensor cells = out.at("cells").toTensor();
+```
+
+The inputs are those of `UnifiedSampler.sample`: the energy in the unit of
+the CaloCloudi data, the direction in its coordinates, the pdg. A seed < 0
+draws from torch's global random state. `generator.per_layer(...)` and
+`generator.showers_from_per_layer(...)` run the two stages on their own, for
+example to shower given numbers per layer.
+
 # Tests
 
 `pip install pytest pytest-mock`, then `pytest` from the repository root; see

@@ -29,6 +29,19 @@ import torch
 from . import inference
 
 POINTCOUNTFM_PATH_VARIABLE = "POINTCOUNTFM_PATH"
+SEED_BOUND = 2**62
+
+
+def stage_seeds(seed):
+    """Seeds for the point count and the diffusion stage, drawn from ``seed``.
+
+    The two stages need different streams of random numbers: seeded alike,
+    the noise of the first events' point counts would be the noise of their
+    first points.
+    """
+    generator = torch.Generator().manual_seed(int(seed))
+    seeds = torch.randint(0, SEED_BOUND, (2,), generator=generator)
+    return int(seeds[0]), int(seeds[1])
 
 
 def load_point_count_sampler(model_dir, repo_path=None, device="cpu", **kwargs):
@@ -423,7 +436,8 @@ class UnifiedSampler:
             Particle type; needed when either model is conditioned on it.
         seed : int, optional
             Makes the whole draw repeatable; the global torch random state is
-            restored afterwards.
+            restored afterwards. The two stages get their own seeds, drawn
+            from this one (``stage_seeds``).
         return_points : bool
             Also return the points before they are binned into cells.
 
@@ -437,15 +451,16 @@ class UnifiedSampler:
             ``points``: ``[n, n_points, 4]`` likewise.
         """
         cond = self.build_cond(energy, direction, pdg)
+        pcfm_seed, diffusion_seed = (None, None) if seed is None else stage_seeds(seed)
         points_per_layer, energy_per_layer = self.per_layer(
-            energy, direction, pdg, seed
+            energy, direction, pdg, pcfm_seed
         )
         devices = []
         if torch.device(self.config["device"]).type == "cuda":
             devices = [torch.device(self.config["device"])]
         with torch.random.fork_rng(devices=devices, enabled=seed is not None):
             if seed is not None:
-                torch.manual_seed(seed)
+                torch.manual_seed(diffusion_seed)
             cells, points = self.showers_from_per_layer(
                 cond, points_per_layer, energy_per_layer
             )

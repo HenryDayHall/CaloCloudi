@@ -67,6 +67,13 @@ skips itself unless `POINTCOUNTFM_PATH` names a checkout that has
 `src/pcfm_sampler.py`. `test_prepare_pcfm.py` runs
 `scripts/prepare_PCFMtraining.py` on files from `padded_dataset`.
 
+`test_standalone.py` checks that the TorchScript `ShowerGenerator` gives the
+same showers as `UnifiedSampler` for the same seed, eager and scripted, for
+the heun and euler solvers, a consistency model and a reordered conditioning.
+It uses a stand-in for PointCountFM to test the runner script; the last two
+tests train a real PointCountFM model and check the whole export, and skip
+themselves without `POINTCOUNTFM_PATH`.
+
 ## Behaviour these tests pin down
 
 Tests carrying an explanatory docstring or comment record current behaviour
