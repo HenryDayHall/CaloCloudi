@@ -68,10 +68,14 @@ skips itself unless `POINTCOUNTFM_PATH` names a checkout that has
 `scripts/prepare_PCFMtraining.py` on files from `padded_dataset`.
 
 `test_standalone.py` checks that the TorchScript `ShowerGenerator` gives the
-same showers as `UnifiedSampler` for the same seed, eager and scripted, for
-the heun and euler solvers, a consistency model and a reordered conditioning.
-It uses a stand-in for PointCountFM to test the runner script; the last two
-tests train a real PointCountFM model and check the whole export, and skip
+same points as `UnifiedSampler` for the same seed, eager and scripted, for
+the heun and euler solvers, a consistency model, a reordered conditioning,
+and a diffusion model that gives some of its points no energy, with and
+without rescaling. The expected output is the `UnifiedSampler`'s points
+taken to the layout of the export by `local_points` in
+`scripts/export_torchscript.py`, which is tested on its own. It uses a
+stand-in for PointCountFM to test the runner script; the last two tests
+train a real PointCountFM model and check the whole export, and skip
 themselves without `POINTCOUNTFM_PATH`.
 
 ## Behaviour these tests pin down

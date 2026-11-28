@@ -2,10 +2,14 @@
 Tests for src/evaluation/standalone.py, scripts/export_torchscript.py and
 scripts/run_exported_model.py.
 
-The exported module has to do exactly what ``UnifiedSampler`` does. Without
-PointCountFM the shower half is compared; with ``POINTCOUNTFM_PATH`` set the
-last tests train a small PointCountFM model and compare the whole thing,
-including through the export script.
+The exported module has to give exactly the points ``UnifiedSampler`` does,
+in its own layout: how many points of each layer have energy, and the points
+as z, x, layer and energy. What is expected is the ``UnifiedSampler``'s
+points taken to that layout by ``export_torchscript.local_points``, as the
+export script checks a file. Without PointCountFM the shower half is
+compared; with ``POINTCOUNTFM_PATH`` set the last tests train a small
+PointCountFM model and compare the whole thing, including through the export
+script.
 """
 
 import importlib.util
@@ -22,6 +26,7 @@ from conftest import add_diffusion_entries, base_config  # noqa: E402
 from test_unified_sampler import FakePointCounts  # noqa: E402
 
 from src.data import transforms  # noqa: E402
+from src.detector_map import get_layer_centers  # noqa: E402
 from src.diffusion import Diffusion, PointwiseNet_kDiffusion  # noqa: E402
 from src.evaluation import standalone, unified_sampler  # noqa: E402
 
@@ -39,6 +44,9 @@ def load_script(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+EXPORT = load_script("export_torchscript")
 
 
 def with_partial_preprocessing(config):
@@ -101,21 +109,30 @@ def with_partial_preprocessing(config):
     return config
 
 
-def diffusion_config(**model):
+def diffusion_config(data=None, **model):
     config = with_partial_preprocessing(
         add_diffusion_entries(base_config("unused", fmt="showerdata"))
     )
+    config["data"].update(data or {})
     config["model"].update(model)
     return config
 
 
-def unified_with_fake_counts(config, distilled=False, batch_size=4, seed=0):
+# With this the untrained diffusion model gives about a quarter of its points
+# no energy (zero or less), so those are dropped and not counted.
+FEW_ENERGIES = {"log_Emean": 6.5}
+
+
+def unified_with_fake_counts(
+    config, distilled=False, batch_size=4, seed=0, rescale_energy=True
+):
     torch.manual_seed(seed)
     model = Diffusion(config, distillation=distilled)
     return unified_sampler.UnifiedSampler(
         config,
         model,
         FakePointCounts(uses_labels=True),
+        rescale_energy=rescale_energy,
         batch_size=batch_size,
         printer=lambda *args: None,
     )
@@ -139,24 +156,26 @@ def numbers_per_layer(n, seed=2):
     return points, energies
 
 
-def assert_same_showers(found, expected_cells, expected_points):
-    cells = found["cells"].numpy()
-    points = found["points"].numpy()
-    assert cells.shape == expected_cells.shape
+def assert_same_showers(found, expected):
+    """``found``, the module's (points_per_layer, points) tensors, against the
+    expected arrays."""
+    counts, points = (tensor.numpy() for tensor in found)
+    expected_counts, expected_points = expected
+    np.testing.assert_array_equal(counts, expected_counts)
     assert points.shape == expected_points.shape
-    # positions are placed identically; energies may differ in the last bit
-    # of float32, from sums taken in another order
-    np.testing.assert_array_equal(cells[:, :, :3], expected_cells[:, :, :3])
+    # positions and layers come out identically; energies may differ in the
+    # last bit of float32, from sums taken in another order
     np.testing.assert_array_equal(points[:, :, :3], expected_points[:, :, :3])
-    np.testing.assert_allclose(cells[:, :, 3], expected_cells[:, :, 3], rtol=1e-6)
     np.testing.assert_allclose(points[:, :, 3], expected_points[:, :, 3], rtol=1e-6)
 
 
 def reference_showers(unified, energy, direction, pdg, points, energies, seed):
     cond = unified.build_cond(energy, direction, pdg)
     torch.manual_seed(seed)
-    cells, points = unified.showers_from_per_layer(cond, points, energies)
-    return unified_sampler.pad_events(cells), unified_sampler.pad_events(points)
+    _, detector_points = unified.showers_from_per_layer(cond, points, energies)
+    return EXPORT.local_points(
+        unified_sampler.pad_events(detector_points), unified.config
+    )
 
 
 def as_tensors(*arrays):
@@ -253,6 +272,50 @@ def test_the_point_network_is_copied_exactly():
 
 
 # --------------------------------------------------------------------------- #
+# the export script's reference
+# --------------------------------------------------------------------------- #
+class TestLocalPoints:
+    """``local_points`` takes ``UnifiedSampler`` points in detector
+    coordinates to the layout of the exported model."""
+
+    def test_layers_are_read_from_the_heights(self):
+        config = diffusion_config()
+        centers = get_layer_centers(config, coordinates="detector")
+        # x, y, z, e; event 0 has points in layers 2, 0, 2, 1, event 1 none
+        detector = np.zeros((2, 5, 4))
+        detector[0, :4] = [
+            [1.0, centers[2], 10.0, 0.1],
+            [2.0, centers[0], 20.0, 0.2],
+            [3.0, centers[2], 30.0, 0.3],
+            [4.0, centers[1], 40.0, 0.4],
+        ]
+
+        counts, points = EXPORT.local_points(detector, config)
+
+        np.testing.assert_array_equal(counts, [[1, 1, 2], [0, 0, 0]])
+        assert points.shape == (2, 4, 4)
+        # z, x, layer, e: in order of layer, otherwise as given
+        np.testing.assert_array_equal(
+            points[0],
+            [
+                [20.0, 2.0, 0.0, 0.2],
+                [40.0, 4.0, 1.0, 0.4],
+                [10.0, 1.0, 2.0, 0.1],
+                [30.0, 3.0, 2.0, 0.3],
+            ],
+        )
+        assert np.all(points[1] == 0)
+
+    def test_a_point_between_layers_is_refused(self):
+        config = diffusion_config()
+        detector = np.zeros((1, 1, 4))
+        detector[0, 0] = [0.0, 1812.0, 0.0, 1.0]
+
+        with pytest.raises(ValueError, match="height"):
+            EXPORT.local_points(detector, config)
+
+
+# --------------------------------------------------------------------------- #
 # the shower half, against UnifiedSampler
 # --------------------------------------------------------------------------- #
 VARIANTS = {
@@ -264,6 +327,11 @@ VARIANTS = {
         {},
         {"cond_features": ["incident_energy", "incident_pdg", "incident_direction"]},
     ),
+    "points without energy": ({"data": FEW_ENERGIES}, {}),
+    "points without energy, not rescaled": (
+        {"data": FEW_ENERGIES, "rescale_energy": False},
+        {},
+    ),
 }
 
 
@@ -271,11 +339,13 @@ class TestShowers:
     @pytest.fixture(params=list(VARIANTS))
     def built(self, request):
         options, model = VARIANTS[request.param]
-        config = diffusion_config(**model)
+        config = diffusion_config(data=options.get("data"), **model)
         if "sampler" in options:
             config["sampler"] = options["sampler"]
         unified = unified_with_fake_counts(
-            config, distilled=options.get("distilled", False)
+            config,
+            distilled=options.get("distilled", False),
+            rescale_energy=options.get("rescale_energy", True),
         )
         generator = standalone.build_shower_generator(unified, with_point_counts=False)
         return unified, generator
@@ -292,7 +362,7 @@ class TestShowers:
             *as_tensors(energy, direction, pdg, points, energies), seed=5
         )
 
-        assert_same_showers(found, *expected)
+        assert_same_showers(found, expected)
 
     def test_scripted(self, built):
         unified, generator = built
@@ -307,13 +377,13 @@ class TestShowers:
             *as_tensors(energy, direction, pdg, points, energies), seed=5
         )
 
-        assert_same_showers(found, *expected)
+        assert_same_showers(found, expected)
 
 
 class TestShowerGenerator:
     @pytest.fixture(scope="class")
     def scripted(self):
-        unified = unified_with_fake_counts(diffusion_config())
+        unified = unified_with_fake_counts(diffusion_config(data=FEW_ENERGIES))
         generator = standalone.build_shower_generator(unified, with_point_counts=False)
         return unified, torch.jit.script(generator)
 
@@ -327,24 +397,42 @@ class TestShowerGenerator:
 
         expected = generator.showers_from_per_layer(*args, seed=3)
         found = loaded.showers_from_per_layer(*args, seed=3)
-        for key in expected:
-            assert torch.equal(found[key], expected[key])
+        assert len(found) == 2
+        for found_tensor, expected_tensor in zip(found, expected):
+            assert torch.equal(found_tensor, expected_tensor)
 
-    def test_the_layers_of_the_points(self, scripted):
-        unified, generator = scripted
+    def test_the_layout_of_the_points(self, scripted):
+        _, generator = scripted
         energy, direction, pdg = particles(6)
         points, energies = numbers_per_layer(6)
 
-        found = generator.showers_from_per_layer(
+        counts, found = generator.showers_from_per_layer(
             *as_tensors(energy, direction, pdg, points, energies), seed=3
         )
 
-        layers = found["layers"].numpy()
-        real = found["points"].numpy()[:, :, 3] > 0
-        np.testing.assert_array_equal(layers >= 0, real)
+        assert counts.dtype == torch.int64
+        assert found.dtype == torch.float32
+        counts, found = counts.numpy(), found.numpy()
+        assert found.shape == (6, counts.sum(axis=1).max(), 4)
         for event in range(6):
-            counts = np.bincount(layers[event][real[event]], minlength=N_LAYERS)
-            assert np.all(counts <= points[event])
+            n = counts[event].sum()
+            # the points of each layer in turn, all with energy, then zeros
+            np.testing.assert_array_equal(
+                found[event, :n, 2], np.repeat(np.arange(N_LAYERS), counts[event])
+            )
+            assert np.all(found[event, :n, 3] > 0)
+            assert np.all(found[event, n:] == 0)
+        assert np.all(counts <= points)
+
+    def test_points_without_energy_are_not_counted(self, scripted):
+        _, generator = scripted
+        points, energies = numbers_per_layer(10)
+
+        counts, _ = generator.showers_from_per_layer(
+            *as_tensors(*particles(10), points, energies), seed=5
+        )
+
+        assert 0 < counts.sum() < points.sum()
 
     def test_without_a_seed_the_global_state_is_used(self, scripted):
         _, generator = scripted
@@ -355,7 +443,8 @@ class TestShowerGenerator:
         torch.manual_seed(9)
         second = generator.showers_from_per_layer(*args)
 
-        assert torch.equal(first["cells"], second["cells"])
+        for first_tensor, second_tensor in zip(first, second):
+            assert torch.equal(first_tensor, second_tensor)
 
     def test_an_unknown_pdg_is_refused(self, scripted):
         _, generator = scripted
@@ -372,7 +461,7 @@ class TestShowerGenerator:
         _, generator = scripted
 
         with pytest.raises(Exception, match="without PointCountFM"):
-            generator.per_layer(*as_tensors(*particles(2)))
+            generator(*as_tensors(*particles(2)))
 
     def test_the_stage_seeds_are_the_unified_samplers(self, scripted):
         _, generator = scripted
@@ -418,9 +507,10 @@ class FakeFlowCounts(FakePointCounts):
 
 @pytest.fixture
 def exported(tmp_path):
+    config = diffusion_config(data=FEW_ENERGIES)
     unified = unified_sampler.UnifiedSampler(
-        diffusion_config(),
-        Diffusion(diffusion_config()),
+        config,
+        Diffusion(config),
         FakeFlowCounts(),
         point_count_kwargs={"n_steps": 3},
         printer=lambda *args: None,
@@ -438,24 +528,23 @@ class TestWholeGenerator:
 
         out = generator(energy, direction, pdg, seed=1)
 
-        assert set(out) == {
-            "cells",
-            "points",
-            "layers",
-            "points_per_layer",
-            "energy_per_layer",
-        }
-        assert out["points_per_layer"].shape == (5, N_LAYERS)
-        assert out["energy_per_layer"].shape == (5, N_LAYERS)
-        assert out["cells"].shape[0] == 5
+        assert isinstance(out, tuple) and len(out) == 2
+        counts, points = (tensor.numpy() for tensor in out)
+        assert counts.shape == (5, N_LAYERS)
+        assert points.shape == (5, counts.sum(axis=1).max(), 4)
+        # what PointCountFM asked for, drawn as forward draws it
+        asked, energy_per_layer = generator.per_layer(
+            energy, direction, pdg, generator.stage_seeds(1)[0]
+        )
+        assert np.all(counts <= asked.numpy())
         # each layer gets the energy asked for, where it has points
         deposited = np.zeros((5, N_LAYERS))
-        points = out["points"].numpy()
-        layers = out["layers"].numpy()
         for event in range(5):
-            real = layers[event] >= 0
-            np.add.at(deposited[event], layers[event][real], points[event, real, 3])
-        expected = out["energy_per_layer"].numpy() * (deposited > 0)
+            real = points[event, :, 3] > 0
+            assert real.sum() == counts[event].sum()
+            layers = points[event, real, 2].astype(int)
+            np.add.at(deposited[event], layers, points[event, real, 3])
+        expected = energy_per_layer.numpy() * (counts > 0)
         np.testing.assert_allclose(deposited, expected, rtol=1e-5)
 
     def test_a_seed_repeats(self, exported):
@@ -465,8 +554,8 @@ class TestWholeGenerator:
         first = generator(*args, seed=7)
         second = generator(*args, seed=7)
 
-        for key in first:
-            assert torch.equal(first[key], second[key])
+        for first_tensor, second_tensor in zip(first, second):
+            assert torch.equal(first_tensor, second_tensor)
 
     def test_the_runner(self, exported, tmp_path):
         runner = load_script("run_exported_model")
@@ -487,18 +576,26 @@ class TestWholeGenerator:
                 "3",
                 "--chunk",
                 "2",
-                "--save-points",
                 "--output",
                 str(output),
             ]
         )
 
         with np.load(output) as f:
-            assert f["cells"].shape[0] == 5
+            assert set(f.files) == {
+                "energy",
+                "direction",
+                "pdg",
+                "points_per_layer",
+                "points",
+            }
             assert f["points_per_layer"].shape == (5, N_LAYERS)
+            assert f["points"].shape[0] == 5
             np.testing.assert_array_equal(f["pdg"], [22, 11, 22, 11, 22])
+            # the chunks are padded to one width
             np.testing.assert_array_equal(
-                f["n_cells"], (f["cells"][:, :, 3] > 0).sum(axis=1)
+                f["points_per_layer"].sum(axis=1),
+                (f["points"][:, :, 3] > 0).sum(axis=1),
             )
 
     def test_the_runner_reads_particles(self, exported, tmp_path):
@@ -602,7 +699,7 @@ def trained_point_counts(tmp_path_factory):
 @pytest.mark.slow
 @pytest.mark.skipif(not HAS_PCFM, reason="set POINTCOUNTFM_PATH to run")
 def test_the_whole_generator_is_the_unified_sampler(trained_point_counts):
-    config = diffusion_config()
+    config = diffusion_config(data=FEW_ENERGIES)
     torch.manual_seed(0)
     unified = unified_sampler.UnifiedSampler(
         config,
@@ -615,24 +712,21 @@ def test_the_whole_generator_is_the_unified_sampler(trained_point_counts):
         printer=lambda *args: None,
     )
     energy, direction, pdg = particles(12)
-    expected = unified.sample(energy, direction, pdg, seed=11, return_points=True)
+    out = unified.sample(energy, direction, pdg, seed=11, return_points=True)
+    expected = EXPORT.local_points(out["points"], config)
 
     generator = torch.jit.script(standalone.build_shower_generator(unified))
     found = generator(*as_tensors(energy, direction, pdg), seed=11)
 
-    np.testing.assert_array_equal(
-        found["points_per_layer"].numpy(), expected["points_per_layer"]
-    )
-    np.testing.assert_array_equal(
-        found["energy_per_layer"].numpy(), expected["energy_per_layer"]
-    )
-    assert_same_showers(found, expected["cells"], expected["points"])
+    assert_same_showers(found, expected)
+    # some points PointCountFM asked for were given no energy
+    assert found[0].sum() < out["points_per_layer"].sum()
 
 
 @pytest.mark.slow
 @pytest.mark.skipif(not HAS_PCFM, reason="set POINTCOUNTFM_PATH to run")
 def test_the_export_script(trained_point_counts, tmp_path):
-    config = diffusion_config()
+    config = diffusion_config(data=FEW_ENERGIES)
     config["output_path"] = str(tmp_path)
     log_dir = tmp_path / "logs" / "run"
     (log_dir / "checkpoints").mkdir(parents=True)

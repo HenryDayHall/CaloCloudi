@@ -9,21 +9,39 @@ torch installed::
 
     import torch
     generator = torch.jit.load("showers.pt")
-    out = generator(energy, direction, pdg, seed=1)
-    out["cells"]             # [n, n_cells, 4] x, y, z, e; detector coordinates
-    out["points"]            # [n, n_points, 4] likewise, before binning
-    out["points_per_layer"]  # [n, n_layers]
-    out["energy_per_layer"]  # [n, n_layers]
+    points_per_layer, points = generator(energy, direction, pdg, seed=1)
 
 or from C++ through ``torch::jit::load``. ``scripts/export_torchscript.py``
 writes such a file and checks it against the ``UnifiedSampler`` it came from.
 
-The module repeats ``UnifiedSampler.sample`` step for step: the same
-conditions, solvers, culling, placement in layers, energy rescaling,
-unshifting and binning into cells, and with a seed the same random numbers.
-Built into it are the network weights, the fitted transforms of both models,
-the noise schedule, and the detector geometry including the cell grid of
-every layer, read from the muon map when it is built.
+It returns nothing else:
+
+``points_per_layer``, int64 ``[n, n_layers]``
+    How many points of each layer have energy. PointCountFM decides how many
+    points a layer gets, but the diffusion model gives some of them no energy
+    (zero or less), and those are not points; so this is at most what
+    PointCountFM asked for.
+``points``, float32 ``[n, n_points, 4]``
+    Those points, in shower local coordinates:
+
+    - ``points[:, :, 0]``: z in detector coordinates, mm
+    - ``points[:, :, 1]``: x in detector coordinates, mm
+    - ``points[:, :, 2]``: layer, from 0 for the first, held as a float
+    - ``points[:, :, 3]``: energy, in the unit of the data
+
+    Each event's points come first, in order of layer, so in event ``i`` the
+    points of layer ``l`` start at row ``points_per_layer[i, :l].sum()``.
+    Zero rows pad every event to ``n_points``, the most points any event has.
+
+The module repeats ``UnifiedSampler.sample`` step for step as far as its
+points: the same conditions, solvers, culling, assignment to layers and
+energy rescaling, and with a seed the same random numbers. The positions are
+the data's x and y, mapped onto the detector z and x axes as
+``inference.sample_to_physical`` maps them, then moved along the incident
+direction by the depth of their layer below the first, as
+``inference.unshift_points`` does. Nothing is placed at the height of its
+layer or binned into cells. Built into it are the network weights, the fitted
+transforms of both models, the noise schedule and the depths of the layers.
 
 Inputs are as for ``UnifiedSampler``: the incident energy in the unit of the
 CaloCloudi data, the direction in the coordinates of the data, and the pdg.
@@ -31,13 +49,13 @@ CaloCloudi data, the direction in the coordinates of the data, and the pdg.
 
 import copy
 import math
-from typing import Dict, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 import torch
 from torch import nn
 
-from ..detector_map import create_map, get_layer_centers
+from ..detector_map import get_layer_centers
 
 # TorchScript cannot read module globals, so the scripted code below spells
 # these numbers out, with the name in a comment.
@@ -315,7 +333,8 @@ class _Missing(nn.Module):
 # the generator
 # --------------------------------------------------------------------------- #
 class ShowerGenerator(nn.Module):
-    """Incident particles in, showers out; see the module docstring.
+    """Incident particles in, points of their showers out; see the module
+    docstring.
 
     Built by ``build_shower_generator``; every attribute is filled there.
     """
@@ -357,16 +376,13 @@ class ShowerGenerator(nn.Module):
     sigma_max: float
     sigma_min: float
     feature_dim: int
-    # detector
+    # data x and y onto detector z and x
     data_low_x: float
     data_low_y: float
     scale_0: float
     scale_1: float
     detector_low_x: float
     detector_low_z: float
-    n_x_edges: List[int]
-    n_z_edges: List[int]
-    cell_key_stride: int
 
     def __init__(self):
         super().__init__()
@@ -384,7 +400,6 @@ class ShowerGenerator(nn.Module):
         generator.manual_seed(seed)
         return generator
 
-    @torch.jit.export
     def stage_seeds(self, seed: int) -> Tuple[int, int]:
         """The seeds of the point count and the diffusion stage for ``seed``.
 
@@ -535,7 +550,6 @@ class ShowerGenerator(nn.Module):
             energies = torch.zeros([n, 0], dtype=torch.float64)
         return counts[:, : self.n_layers], energies
 
-    @torch.jit.export
     def per_layer(
         self,
         energy: torch.Tensor,
@@ -544,7 +558,7 @@ class ShowerGenerator(nn.Module):
         seed: int = -1,
         pcfm_steps: int = -1,
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Points and energy per layer for each incident particle.
+        """Points and energy PointCountFM asks for in each layer.
 
         As ``UnifiedSampler.per_layer``: events over ``max_points_per_event``
         are drawn again, then scaled down. ``seed`` < 0 draws from the global
@@ -699,12 +713,21 @@ class ShowerGenerator(nn.Module):
         return torch.where(remove[:, :, None], torch.zeros_like(restored), restored)
 
     # ------------------------------------------------------------------ #
-    # placing the points
+    # the points of each layer
     # ------------------------------------------------------------------ #
-    def _sample_to_physical(
+    def _assign_layers(
         self, points: torch.Tensor, points_per_layer: torch.Tensor
     ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """As ``inference.sample_to_physical``."""
+        """The layer of each sampled point, as ``inference.sample_to_physical``
+        assigns them.
+
+        Each event keeps as many points as ``points_per_layer`` asks for in
+        total, dropping the padding rows ``_sample_points`` left (all zero)
+        and then the lowest energies. The deepest points (largest data z) go
+        to the last layers, filling each layer with its requested number.
+
+        Returns the layers (int64, -1 for no layer) and which points are kept.
+        """
         n_points = points.shape[1]
         total = points_per_layer.sum(dim=1)
         is_padding = (points == 0).all(dim=2)
@@ -725,41 +748,26 @@ class ShowerGenerator(nn.Module):
         )
         cumulative = torch.cumsum(points_per_layer, dim=1).contiguous()
         layer = torch.searchsorted(cumulative, by_height.contiguous(), right=True)
-        n_layers = points_per_layer.shape[1]
-        has_layer = layer < n_layers
+        has_layer = layer < points_per_layer.shape[1]
         layer_ids = torch.where(has_layer, layer, torch.full_like(layer, -1))
-        layer_centers = self.layer_centers.cpu()
-        centers = layer_centers[torch.clamp(layer, max=n_layers - 1)].to(torch.float32)
-        keep = ~remove
-        zero = torch.zeros_like(energies)
-        detector_x = (points[:, :, 1] - self.data_low_y) * self.scale_1
-        detector_x = detector_x + self.detector_low_x
-        detector_z = (points[:, :, 0] - self.data_low_x) * self.scale_0
-        detector_z = detector_z + self.detector_low_z
-        physical = torch.stack(
-            [
-                torch.where(keep, detector_x, zero),
-                torch.where(has_layer, centers, zero),
-                torch.where(keep, detector_z, zero),
-                torch.where(keep, energies, zero),
-            ],
-            dim=2,
-        )
-        return physical, layer_ids
+        return layer_ids, ~remove
 
-    def _energy_corrections(
+    def _rescale_energies(
         self,
-        physical: torch.Tensor,
+        energies: torch.Tensor,
         layer_ids: torch.Tensor,
         energy_per_layer: torch.Tensor,
     ) -> torch.Tensor:
-        """As ``inference.energy_corrections``."""
-        energies = physical[:, :, 3]
+        """As ``inference.energy_corrections``: the energies of the points
+        rescaled so each layer sums to ``energy_per_layer``.
+
+        Energies of zero or less become zero and stay out of the sums.
+        """
         energies = torch.where(energies <= 0, torch.zeros_like(energies), energies)
         in_layer = layer_ids >= 0
         index = torch.clamp(layer_ids, min=0)
         prior = torch.zeros(
-            [physical.shape[0], energy_per_layer.shape[1]], dtype=torch.float32
+            [energies.shape[0], energy_per_layer.shape[1]], dtype=torch.float32
         )
         prior = prior.scatter_add(
             1, index, torch.where(in_layer, energies, torch.zeros_like(energies))
@@ -768,100 +776,62 @@ class ShowerGenerator(nn.Module):
             prior != 0, energy_per_layer / prior, torch.zeros_like(prior)
         )
         per_point = torch.gather(ratio, 1, index)
-        energies = (energies.to(torch.float64) * per_point).to(torch.float32)
-        return torch.cat([physical[:, :, :3], energies[:, :, None]], dim=2)
+        return (energies.to(torch.float64) * per_point).to(torch.float32)
 
-    def _unshift(
-        self, physical: torch.Tensor, layer_ids: torch.Tensor, direction: torch.Tensor
-    ) -> torch.Tensor:
-        """As ``inference.unshift_points``."""
+    def _lateral(
+        self, points: torch.Tensor, layer_ids: torch.Tensor, direction: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Detector z and x of each point, in mm.
+
+        The data x goes onto the detector z axis and the data y onto x, as in
+        ``inference.sample_to_physical``; then each point moves along the
+        incident direction by the depth of its layer below the first, as in
+        ``inference.unshift_points``.
+        """
+        z = (points[:, :, 0] - self.data_low_x) * self.scale_0
+        z = z + self.detector_low_z
+        x = (points[:, :, 1] - self.data_low_y) * self.scale_1
+        x = x + self.detector_low_x
         direction = direction.to(torch.float64).cpu()
         direction = direction / torch.linalg.norm(direction, dim=1, keepdim=True)
-        offsets = self.layer_offsets.cpu()[torch.clamp(layer_ids, min=0)]
-        x_shift = offsets * direction[:, 1:2]
-        z_shift = offsets * direction[:, 0:1]
-        real = (physical[:, :, 3] > 0) & (layer_ids >= 0)
-        zero = torch.zeros_like(physical[:, :, 0])
-        x = (physical[:, :, 0].to(torch.float64) + x_shift).to(torch.float32)
-        z = (physical[:, :, 2].to(torch.float64) + z_shift).to(torch.float32)
-        return torch.stack(
-            [
-                torch.where(real, x, zero),
-                torch.where(real, physical[:, :, 1], zero),
-                torch.where(real, z, zero),
-                torch.where(real, physical[:, :, 3], zero),
-            ],
-            dim=2,
-        )
+        depth = self.layer_offsets.cpu()[torch.clamp(layer_ids, min=0)]
+        # the direction is (x, y, z) in data coordinates, (z, x, y) in detector
+        z = (z.to(torch.float64) + depth * direction[:, 0:1]).to(torch.float32)
+        x = (x.to(torch.float64) + depth * direction[:, 1:2]).to(torch.float32)
+        return z, x
 
-    @torch.jit.export
-    def cells_from_points(
-        self, points: torch.Tensor, layer_ids: torch.Tensor
-    ) -> torch.Tensor:
-        """Bin placed points into the cells of the detector.
+    def _collect(
+        self,
+        z: torch.Tensor,
+        x: torch.Tensor,
+        layer_ids: torch.Tensor,
+        energies: torch.Tensor,
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The points of a batch that have energy, and how many each layer has.
 
-        As ``inference.physical_to_cells`` followed by keeping the occupied
-        cells of each event, ordered by layer and then by position in the
-        layer, padded with zeros: float64 [n, n_cells, 4].
+        A point needs energy above zero and a layer. Each event's points are
+        moved to its first rows, in order of layer and otherwise in the order
+        generated; the rows after them are zero.
         """
-        points = points.cpu()
-        layer_ids = layer_ids.cpu()
-        all_x_edges = self.x_edges.cpu()
-        all_z_edges = self.z_edges.cpu()
-        x_centers = self.x_centers.cpu()
-        z_centers = self.z_centers.cpu()
-        layer_centers = self.layer_centers.cpu()
-        n_events = points.shape[0]
-        real = (points[:, :, 3] > 0) & (layer_ids >= 0)
-        keys = torch.full(layer_ids.shape, -1, dtype=torch.int64)
-        xs = points[:, :, 0].to(torch.float64)
-        zs = points[:, :, 2].to(torch.float64)
-        for layer in range(self.n_layers):
-            in_layer = real & (layer_ids == layer)
-            if not bool(in_layer.any()):
-                continue
-            x_edges = all_x_edges[layer, : self.n_x_edges[layer]]
-            z_edges = all_z_edges[layer, : self.n_z_edges[layer]]
-            x_bins = torch.bucketize(xs[in_layer], x_edges, right=True)
-            z_bins = torch.bucketize(zs[in_layer], z_edges, right=True)
-            local = (self.n_x_edges[layer] + 1) * z_bins + x_bins
-            keys[in_layer] = layer * self.cell_key_stride + local
-        per_event = self.n_layers * self.cell_key_stride
-        event = torch.arange(n_events)[:, None].expand(layer_ids.shape)
-        global_keys = event[real] * per_event + keys[real]
-        unique, inverse = torch.unique(global_keys, sorted=True, return_inverse=True)
-        cell_energy = torch.zeros(unique.shape[0], dtype=torch.float64)
-        cell_energy = cell_energy.index_add(
-            0, inverse, points[:, :, 3][real].to(torch.float64)
+        real = (energies > 0) & (layer_ids >= 0)
+        n_events = real.shape[0]
+        counts = torch.zeros([n_events, self.n_layers], dtype=torch.int64)
+        counts = counts.scatter_add(
+            1, torch.clamp(layer_ids, min=0), real.to(torch.int64)
         )
-        cell_event = torch.div(unique, per_event, rounding_mode="floor")
-        key = unique - cell_event * per_event
-        cell_layer = torch.div(key, self.cell_key_stride, rounding_mode="floor")
-        local = key - cell_layer * self.cell_key_stride
-        n_x_ids = self.n_x_ids.cpu()[cell_layer]
-        x_index = torch.remainder(local, n_x_ids)
-        z_index = torch.div(local, n_x_ids, rounding_mode="floor")
-        cells = torch.stack(
-            [
-                x_centers[cell_layer, x_index],
-                layer_centers[cell_layer],
-                z_centers[cell_layer, z_index],
-                cell_energy,
-            ],
-            dim=1,
-        )
-        counts = torch.bincount(cell_event, minlength=n_events)
-        width = int(counts.max().item()) if n_events > 0 else 0
-        starts = torch.cumsum(counts, dim=0) - counts
-        position = torch.arange(unique.shape[0]) - starts[cell_event]
-        out = torch.zeros([n_events, width, 4], dtype=torch.float64)
-        out[cell_event, position] = cells
-        return out
+        key = torch.where(real, layer_ids, torch.full_like(layer_ids, self.n_layers))
+        n_real = real.sum(dim=1)
+        width = int(n_real.max().item()) if n_events > 0 else 0
+        order = torch.argsort(key, dim=1, stable=True)[:, :width]
+        points = torch.stack([z, x, layer_ids.to(torch.float32), energies], dim=2)
+        points = torch.gather(points, 1, order[:, :, None].expand(-1, -1, 4))
+        valid = torch.arange(width)[None, :] < n_real[:, None]
+        points = torch.where(valid[:, :, None], points, torch.zeros_like(points))
+        return counts, points
 
     # ------------------------------------------------------------------ #
     # showers
     # ------------------------------------------------------------------ #
-    @torch.jit.export
     def showers_from_per_layer(
         self,
         energy: torch.Tensor,
@@ -871,13 +841,12 @@ class ShowerGenerator(nn.Module):
         energy_per_layer: torch.Tensor,
         seed: int = -1,
         batch_size: int = -1,
-    ) -> Dict[str, torch.Tensor]:
-        """Showers for given numbers per layer.
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """The points of showers with given numbers per layer.
 
-        As ``UnifiedSampler.showers_from_per_layer``. ``energy_per_layer`` may
-        be [n, 0] when the energies are not rescaled. Returns ``cells``
-        (float64 [n, n_cells, 4]), ``points`` (float32 [n, n_points, 4]) and
-        ``layers`` (int64 [n, n_points], the layer of each point).
+        As ``UnifiedSampler.showers_from_per_layer``, up to the points it
+        places in the detector. ``energy_per_layer`` may be [n, 0] when the
+        energies are not rescaled. Returns what ``forward`` does.
         """
         if batch_size <= 0:
             batch_size = self.default_batch_size
@@ -897,54 +866,42 @@ class ShowerGenerator(nn.Module):
             raise ValueError("Rescaling the energies needs energy_per_layer")
         n_events = energy.shape[0]
         cond = self._diffusion_condition(energy, direction, pdg)
-        direction = direction.to(torch.float64).cpu()
+        direction = direction.to(torch.float64)
         num_points = points_per_layer.sum(dim=1)
         generator = self._generator(seed)
+        counts = torch.zeros([n_events, self.n_layers], dtype=torch.int64)
         all_points: List[torch.Tensor] = []
-        all_layers: List[torch.Tensor] = []
         with torch.no_grad():
             for start in range(0, n_events, batch_size):
                 stop = min(start + batch_size, n_events)
                 batch_points = num_points[start:stop]
                 if int(batch_points.max().item()) == 0:
                     all_points.append(torch.zeros([stop - start, 0, 4]))
-                    all_layers.append(torch.zeros([stop - start, 0], dtype=torch.int64))
                     continue
                 sample = self._sample_points(cond[start:stop], batch_points, generator)
-                physical, layer_ids = self._sample_to_physical(
+                layer_ids, kept = self._assign_layers(
                     sample, points_per_layer[start:stop]
                 )
+                energies = sample[:, :, 3]
+                energies = torch.where(kept, energies, torch.zeros_like(energies))
                 if self.rescale_energy:
-                    physical = self._energy_corrections(
-                        physical, layer_ids, energy_per_layer[start:stop]
+                    energies = self._rescale_energies(
+                        energies, layer_ids, energy_per_layer[start:stop]
                     )
-                physical = self._unshift(physical, layer_ids, direction[start:stop])
-                all_points.append(physical)
-                all_layers.append(layer_ids)
+                z, x = self._lateral(sample, layer_ids, direction[start:stop])
+                batch_counts, batch_out = self._collect(z, x, layer_ids, energies)
+                counts[start:stop] = batch_counts
+                all_points.append(batch_out)
         width = 0
         for batch in all_points:
             width = max(width, batch.shape[1])
-        padded_points = torch.zeros([n_events, width, 4])
-        padded_layers = torch.full([n_events, width], -1, dtype=torch.int64)
+        points = torch.zeros([n_events, width, 4])
         start = 0
-        for batch, layers in zip(all_points, all_layers):
+        for batch in all_points:
             stop = start + batch.shape[0]
-            padded_points[start:stop, : batch.shape[1]] = batch
-            padded_layers[start:stop, : batch.shape[1]] = layers
+            points[start:stop, : batch.shape[1]] = batch
             start = stop
-        cells = self.cells_from_points(padded_points, padded_layers)
-        # the points of each event with energy, in the order generated
-        keep = padded_points[:, :, 3] > 0
-        order = torch.argsort((~keep).to(torch.int64), dim=1, stable=True)
-        kept = keep.sum(dim=1)
-        kept_width = int(kept.max().item()) if n_events > 0 else 0
-        order = order[:, :kept_width]
-        points = torch.gather(padded_points, 1, order[:, :, None].expand(-1, -1, 4))
-        layers = torch.gather(padded_layers, 1, order)
-        valid = torch.arange(kept_width)[None, :] < kept[:, None]
-        points = torch.where(valid[:, :, None], points, torch.zeros_like(points))
-        layers = torch.where(valid, layers, torch.full_like(layers, -1))
-        return {"cells": cells, "points": points, "layers": layers}
+        return counts, points
 
     def forward(
         self,
@@ -954,8 +911,10 @@ class ShowerGenerator(nn.Module):
         seed: int = -1,
         pcfm_steps: int = -1,
         batch_size: int = -1,
-    ) -> Dict[str, torch.Tensor]:
-        """One shower per incident particle; as ``UnifiedSampler.sample``.
+    ) -> Tuple[torch.Tensor, torch.Tensor]:
+        """One shower per incident particle, as points.
+
+        As ``UnifiedSampler.sample`` with the same seed, as far as its points.
 
         Parameters
         ----------
@@ -972,8 +931,12 @@ class ShowerGenerator(nn.Module):
 
         Returns
         -------
-        dict of ``cells``, ``points``, ``layers``, ``points_per_layer`` and,
-        when the point count model gives them, ``energy_per_layer``.
+        points_per_layer : int64 [n, n_layers]
+            How many points of each layer have energy.
+        points : float32 [n, n_points, 4]
+            Those points: z and x in detector coordinates (mm), layer and
+            energy; per event in order of layer, zero padded. See the module
+            docstring.
         """
         pcfm_seed = -1
         diffusion_seed = -1
@@ -982,7 +945,7 @@ class ShowerGenerator(nn.Module):
         points_per_layer, energy_per_layer = self.per_layer(
             energy, direction, pdg, pcfm_seed, pcfm_steps
         )
-        out = self.showers_from_per_layer(
+        return self.showers_from_per_layer(
             energy,
             direction,
             pdg,
@@ -991,55 +954,13 @@ class ShowerGenerator(nn.Module):
             diffusion_seed,
             batch_size,
         )
-        out["points_per_layer"] = points_per_layer
-        if self.pcfm_generates_energy:
-            out["energy_per_layer"] = energy_per_layer
-        return out
 
 
 # --------------------------------------------------------------------------- #
 # building it
 # --------------------------------------------------------------------------- #
-def _cell_tables(config):
-    """Bin edges and centres of the cells of every layer, as
-    ``inference.physical_to_cells`` makes them, padded into arrays."""
-    layers, _ = create_map(config)
-    x_edges, z_edges, x_centers, z_centers = [], [], [], []
-    for layer in layers:
-        for edges_in, edges_out, centers_out in (
-            (layer["xedges"], x_edges, x_centers),
-            (layer["zedges"], z_edges, z_centers),
-        ):
-            edges = np.sort(np.asarray(edges_in, dtype=float))
-            centers = 0.5 * (edges[1:] + edges[:-1])
-            centers = np.concatenate(([edges[0] - 10], centers, [edges[-1] + 10]))
-            edges_out.append(edges)
-            centers_out.append(centers)
-
-    def pad(rows):
-        width = max(len(row) for row in rows)
-        table = np.zeros((len(rows), width))
-        for i, row in enumerate(rows):
-            table[i, : len(row)] = row
-        return torch.from_numpy(table)
-
-    n_x_edges = [len(edges) for edges in x_edges]
-    n_z_edges = [len(edges) for edges in z_edges]
-    stride = max((nx + 1) * (nz + 1) for nx, nz in zip(n_x_edges, n_z_edges))
-    return {
-        "x_edges": pad(x_edges),
-        "z_edges": pad(z_edges),
-        "x_centers": pad(x_centers),
-        "z_centers": pad(z_centers),
-        "n_x_edges": n_x_edges,
-        "n_z_edges": n_z_edges,
-        "n_x_ids": torch.tensor([n + 1 for n in n_x_edges], dtype=torch.int64),
-        "stride": stride,
-    }
-
-
 def _add_diffusion(generator, config, sampler):
-    """Fill in the diffusion model and the detector, from an
+    """Fill in the diffusion model and what places its points, from an
     ``inference.Sampler`` and its config."""
     model = sampler.model
     if config.get("sampler") not in ("heun", "euler"):
@@ -1089,7 +1010,7 @@ def _add_diffusion(generator, config, sampler):
     if unknown:
         raise NotImplementedError(f"Unknown conditioning features {unknown}")
     if "incident_direction" not in features:
-        raise ValueError("Placing the showers needs incident_direction")
+        raise ValueError("Shifting the layers needs incident_direction")
     generator.cond_layout = [codes[feature] for feature in features]
     generator.simulate_pdgs = [int(code) for code in config.get("simulate_pdgs", [])]
     widths = {"incident_energy": 1, "incident_direction": 3}
@@ -1102,13 +1023,13 @@ def _add_diffusion(generator, config, sampler):
         sampler.preprocess_features, generator.feature_dim
     )
 
-    # the detector
+    # depth of each layer below the first, for the shift along the direction
     layer_centers = get_layer_centers(config, coordinates="detector").astype(float)
-    generator.register_buffer("layer_centers", torch.from_numpy(layer_centers))
     generator.register_buffer(
         "layer_offsets", torch.from_numpy(layer_centers - layer_centers[0])
     )
     generator.n_layers = len(layer_centers)
+    # data x and y onto detector z and x
     data = config["data"]
     generator.data_low_x = float(data["Xmin"])
     generator.detector_low_z = float(data["Zmin_in_detector"])
@@ -1122,12 +1043,6 @@ def _add_diffusion(generator, config, sampler):
         (data["Xmax_in_detector"] - data["Xmin_in_detector"])
         / (data["Ymax"] - data["Ymin"])
     )
-    tables = _cell_tables(config)
-    for name in ("x_edges", "z_edges", "x_centers", "z_centers", "n_x_ids"):
-        generator.register_buffer(name, tables[name])
-    generator.n_x_edges = tables["n_x_edges"]
-    generator.n_z_edges = tables["n_z_edges"]
-    generator.cell_key_stride = tables["stride"]
 
 
 def _add_point_counts(generator, point_counts, point_count_kwargs):
@@ -1247,11 +1162,12 @@ def _add_no_point_counts(generator):
 
 
 def build_shower_generator(unified, with_point_counts=True):
-    """A ``ShowerGenerator`` doing what ``unified`` (a ``UnifiedSampler``) does.
+    """A ``ShowerGenerator`` doing what ``unified`` (a ``UnifiedSampler``) does,
+    as far as its points.
 
     With ``with_point_counts=False`` PointCountFM is left out, and the
-    generator only turns given numbers per layer into showers
-    (``showers_from_per_layer``).
+    generator only turns given numbers per layer into points
+    (``showers_from_per_layer``); ``forward`` then raises.
 
     The result runs eagerly as it is; ``torch.jit.script`` it to save it.
     """

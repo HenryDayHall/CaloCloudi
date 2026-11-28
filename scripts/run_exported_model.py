@@ -14,15 +14,15 @@ with the .pt file written by scripts/export_torchscript.py.
         --output showers.h5
 
 Energies are in the unit of the CaloCloudi data, directions in its
-coordinates. The output holds the incident particles, the points and energy
-per layer, and the cells of each shower ([n, n_cells, 4]: x, y, z, e in
-detector coordinates, zero padded, with n_cells per event), optionally the
-points too.
+coordinates. The output holds the incident particles and what the model
+gives: ``points_per_layer`` ([n, n_layers], the points with energy in each
+layer) and ``points`` ([n, n_points, 4]: z and x in detector coordinates in
+mm, layer, energy; each event's points in order of layer, zero padded).
 
 From Python directly:
 
     generator = torch.jit.load("showers.pt")
-    out = generator(energy, direction, pdg, seed=1)
+    points_per_layer, points = generator(energy, direction, pdg, seed=1)
 """
 
 import argparse
@@ -56,7 +56,6 @@ def parse_arguments(args=None):
     parser.add_argument("--seed", type=int, default=-1, help="< 0: not repeatable")
     parser.add_argument("--chunk", type=int, default=1000, help="Events per call")
     parser.add_argument("--device", default="cpu")
-    parser.add_argument("--save-points", action="store_true")
     return parser.parse_args(args)
 
 
@@ -121,40 +120,33 @@ def main(args=None):
     pdg = np.asarray(pdg, dtype=np.int64).reshape(-1)
     n = len(energy)
 
-    pieces = {}
+    counts, points = [], []
     start_time = time.time()
     for chunk, start in enumerate(range(0, n, parsed.chunk)):
         stop = min(start + parsed.chunk, n)
         seed = parsed.seed + chunk if parsed.seed >= 0 else -1
         with torch.no_grad():
-            out = generator(
+            chunk_counts, chunk_points = generator(
                 torch.from_numpy(energy[start:stop]),
                 torch.from_numpy(direction[start:stop]),
                 torch.from_numpy(pdg[start:stop]),
                 seed=seed,
             )
-        for key, value in out.items():
-            pieces.setdefault(key, []).append(value.cpu().numpy())
+        counts.append(chunk_counts.cpu().numpy())
+        points.append(chunk_points.cpu().numpy())
         print(f"{stop}/{n} showers, {time.time() - start_time:.1f} s")
 
-    cells = pieces.pop("cells")
-    n_cells = np.concatenate([(c[:, :, 3] > 0).sum(axis=1) for c in cells])
-    arrays = {
-        "energy": energy,
-        "direction": direction,
-        "pdg": pdg,
-        "cells": pad_to(cells, int(n_cells.max(initial=0))),
-        "n_cells": n_cells,
-        "points_per_layer": np.concatenate(pieces.pop("points_per_layer")),
-    }
-    if "energy_per_layer" in pieces:
-        arrays["energy_per_layer"] = np.concatenate(pieces.pop("energy_per_layer"))
-    if parsed.save_points:
-        points = pieces.pop("points")
-        n_points = np.concatenate([(p[:, :, 3] > 0).sum(axis=1) for p in points])
-        arrays["points"] = pad_to(points, int(n_points.max(initial=0)))
-        arrays["n_points"] = n_points
-    save(parsed.output, arrays)
+    width = max([chunk.shape[1] for chunk in points], default=0)
+    save(
+        parsed.output,
+        {
+            "energy": energy,
+            "direction": direction,
+            "pdg": pdg,
+            "points_per_layer": np.concatenate(counts),
+            "points": pad_to(points, width),
+        },
+    )
     print(f"Saved {n} showers to {parsed.output}")
 
 

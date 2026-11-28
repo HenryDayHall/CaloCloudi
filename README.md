@@ -54,8 +54,9 @@ From Python, `src.evaluation.unified_sampler.UnifiedSampler` does the same
 
 ## Without the repositories: one TorchScript file
 
-Both models, with everything the unified sampler does around them, can be
-exported to one TorchScript `.pt` file. Running it needs only torch: no
+Both models, with what the unified sampler does around them as far as its
+points, can be exported to one TorchScript `.pt` file that gives the points
+of each shower in shower local coordinates. Running it needs only torch: no
 CaloCloudi, PointCountFM or k-diffusion. It can also be loaded from C++ with
 libtorch.
 
@@ -64,9 +65,25 @@ libtorch.
 
 The export options are those of `generate_unified.py`. They are frozen into
 the file, together with the weights, the fitted transforms, the noise
-schedule and the cell grid of every layer. The script then loads the file
-back and checks it gives the same showers as `UnifiedSampler` for the same
-seed.
+schedule and the depths of the layers. The script then loads the file back
+and checks it gives the same points as `UnifiedSampler` for the same seed.
+
+The file returns two tensors and nothing else:
+
+- `points_per_layer`, int64 `[n, n_layers]`: how many points of each layer
+  have energy. This can be fewer than PointCountFM asked for, since the
+  diffusion model gives some points no energy, and those are not points.
+- `points`, float32 `[n, n_points, 4]`: those points, each event's first and
+  in order of layer, then zero rows, so in event `i` the points of layer `l`
+  start at row `points_per_layer[i, :l].sum()`.
+  - `points[:, :, 0]`: z in detector coordinates, mm
+  - `points[:, :, 1]`: x in detector coordinates, mm
+  - `points[:, :, 2]`: layer, from 0 for the first, held as a float
+  - `points[:, :, 3]`: energy
+
+The positions are those of the data, moved along the incident direction with
+the depth of their layer as `inference.unshift_points` moves them; they are
+not placed at the heights of the layers or binned into cells.
 
 To run it, copy `scripts/run_exported_model.py` next to the `.pt` file
 (it needs torch and numpy, and h5py only to write .h5):
@@ -79,9 +96,7 @@ or use it directly:
 ```python
 import torch
 generator = torch.jit.load("showers.pt")  # map_location="cuda" for a gpu
-out = generator(energy, direction, pdg, seed=1)  # tensors [n], [n, 3], [n]
-out["cells"]  # [n, n_cells, 4]: x, y, z, e in detector coordinates, zero padded
-out["points"], out["layers"], out["points_per_layer"], out["energy_per_layer"]
+points_per_layer, points = generator(energy, direction, pdg, seed=1)  # [n], [n, 3], [n]
 ```
 
 ```cpp
@@ -89,15 +104,14 @@ out["points"], out["layers"], out["points_per_layer"], out["energy_per_layer"]
 auto generator = torch::jit::load("showers.pt");
 auto out = generator.forward({energy, direction, pdg, /*seed*/ int64_t(1),
                               /*pcfm_steps*/ int64_t(-1), /*batch_size*/ int64_t(-1)})
-               .toGenericDict();
-torch::Tensor cells = out.at("cells").toTensor();
+               .toTuple();
+torch::Tensor points_per_layer = out->elements()[0].toTensor();
+torch::Tensor points = out->elements()[1].toTensor();
 ```
 
 The inputs are those of `UnifiedSampler.sample`: the energy in the unit of
 the CaloCloudi data, the direction in its coordinates, the pdg. A seed < 0
-draws from torch's global random state. `generator.per_layer(...)` and
-`generator.showers_from_per_layer(...)` run the two stages on their own, for
-example to shower given numbers per layer.
+draws from torch's global random state.
 
 # Tests
 
