@@ -5,6 +5,7 @@ from ..diffusion import Diffusion
 from ..data.transforms import preprocessing
 from ..data.dataset import from_config as dataset_from_config
 from ..evaluation.inference import evaluating
+from .physics_metric import PhysicsMetric
 
 
 class ValidationChecker:
@@ -110,6 +111,15 @@ def common(config):
         teacher_model,
         ema_model,
     )
+    physics = config["training"].get("physics_metric")
+    if physics:
+        # one-step sample of the distilled model (Sampler sees distillation=True)
+        validation_checker.callables["physics"] = PhysicsMetric(
+            config,
+            n_events=physics.get("n_events", 8),
+            max_points=physics.get("max_points", 4000),
+            every=physics.get("every", 1),
+        )
     setup_dict = {
         "dataloader": dataloader,
         "model": model,

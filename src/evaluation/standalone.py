@@ -64,6 +64,7 @@ LOG = 0
 AFFINE = 1
 STANDARD = 2
 MINMAX = 3
+CLAMP = 4
 # kinds of diffusion solver
 HEUN = 0
 EULER = 1
@@ -89,6 +90,8 @@ def _step_forward(kind: int, p: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         return (x - p[0]) / p[1]
     if kind == 3:  # MINMAX
         return (x - p[0]) / p[1] * p[2] + p[3]
+    if kind == 4:  # CLAMP
+        return torch.clamp(x, min=p[0].min(), max=p[1].max())
     raise ValueError("Unknown transform step")
 
 
@@ -101,6 +104,8 @@ def _step_inverse(kind: int, p: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
         return x * p[1] + p[0]
     if kind == 3:  # MINMAX
         return (x - p[3]) / p[2] * p[1] + p[0]
+    if kind == 4:  # CLAMP -- the same values, the clamp is not invertible
+        return x
     raise ValueError("Unknown transform step")
 
 
@@ -199,6 +204,10 @@ def elementwise_chain(steps, n_columns):
             kinds.append(STANDARD)
             p[0] = _per_column(step.mean, n_columns, "mean")
             p[1] = _per_column(step.std, n_columns, "std")
+        elif name == "Clamp":
+            kinds.append(CLAMP)
+            p[0] = float(step.min)
+            p[1] = float(step.max)
         elif name == "MinMaxScaler":
             kinds.append(MINMAX)
             data_min = step.data_min.detach().cpu().float()
@@ -355,6 +364,7 @@ class ShowerGenerator(nn.Module):
     pcfm_batch_size: int
     pcfm_temperature: float
     pcfm_default_steps: int
+    pcfm_distilled: bool
     has_bias_correction: bool
     bias_n_layers: int
     # between the two
@@ -465,8 +475,12 @@ class ShowerGenerator(nn.Module):
     def _flow(
         self, x0: torch.Tensor, condition: torch.Tensor, n_steps: int
     ) -> torch.Tensor:
-        """As PointCountFM's ``heun_sampler``."""
+        """As PointCountFM's ``heun_sampler``, or one step for a distilled student."""
         x = x0 * self.pcfm_temperature
+        if self.pcfm_distilled:
+            # consistency student: x_hat = t*x + (1-t)*net with t=0
+            t0 = torch.zeros([x.shape[0], 1], device=x.device)
+            return self.pcfm_net(x, t0, condition)
         dt = 1.0 / n_steps
         for step in range(n_steps):
             t = step * dt
@@ -1098,6 +1112,7 @@ def _add_point_counts(generator, point_counts, point_count_kwargs):
     generator.pcfm_batch_size = int(batch_size)
     generator.pcfm_temperature = float(temperature)
     generator.pcfm_default_steps = int(n_steps)
+    generator.pcfm_distilled = bool(getattr(point_counts, "distilled", False))
 
     generator.pcfm_energy = column_transform(point_counts.transform_energy, 1)
     generator.pcfm_fsamp = column_transform(point_counts.transform_fsamp, 1)

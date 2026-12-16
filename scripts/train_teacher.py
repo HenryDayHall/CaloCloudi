@@ -1,6 +1,7 @@
 # TODO introduce a validation setup
 import sys
 import time
+import numpy as np
 import torch
 import k_diffusion
 
@@ -56,6 +57,22 @@ else:
 last_checkpoint_time = time.time()
 
 end_epoch = config["training"]["end_epoch"]
+
+# early stopping on the physics metric, if the config asks for it.  The val
+# loss is not a useful stopping signal: it fell while the physics got worse.
+physics_patience = config["training"].get("physics_patience", 3)
+physics_min_improvement = config["training"].get("physics_min_improvement", 0.02)
+n_physics_seen = len(logger.validation_values.get("physics", []))
+
+
+def physics_stop_signal(values, patience, min_improvement):
+    """True when the last `patience` finite values beat nothing older."""
+    finite = [v for v in values if v is not None and np.isfinite(v)]
+    if len(finite) <= patience:
+        return False
+    older = min(finite[:-patience])
+    recent = min(finite[-patience:])
+    return recent >= older * (1.0 - min_improvement)
 
 logger.add_text(f"Training from epoch {start_epoch + 1} to {end_epoch}")
 logger.do_validation(model)
@@ -128,6 +145,21 @@ for epoch in range(start_epoch + 1, end_epoch + 1):
                 logger.do_validation(model)
                 logger.checkpoint_model(**checkpointable)
                 logger.save()
+
+        physics_values = logger.validation_values.get("physics")
+        if physics_values is not None and len(physics_values) != n_physics_seen:
+            n_physics_seen = len(physics_values)
+            if physics_stop_signal(
+                physics_values, physics_patience, physics_min_improvement
+            ):
+                logger.add_text(
+                    "Early stop: the physics metric (top-50 radius / target) has "
+                    f"not improved by {physics_min_improvement:.1%} in the last "
+                    f"{physics_patience} measurements: {physics_values[-5:]}"
+                )
+                logger.checkpoint_model(**checkpointable)
+                logger.save()
+                break
     logger.checkpoint_model(**checkpointable)
     logger.do_validation(model)
     logger.save()

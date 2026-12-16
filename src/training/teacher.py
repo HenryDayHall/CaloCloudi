@@ -6,6 +6,7 @@ from ..diffusion import Diffusion
 from ..data.transforms import preprocessing
 from ..data.dataset import from_config as dataset_from_config
 from ..evaluation.inference import evaluating
+from .physics_metric import PhysicsMetric
 
 
 class ValidationChecker:
@@ -91,6 +92,16 @@ def common(config):
         preprocess_conditioning,
         preprocess_features,
     )
+    physics = config["training"].get("physics_metric")
+    if physics:
+        # directed measurement of the failure this model is being retrained for
+        # (see src/training/physics_metric.py); it is what early stopping uses
+        validation_checker.callables["physics"] = PhysicsMetric(
+            config,
+            n_events=physics.get("n_events", 8),
+            max_points=physics.get("max_points", 4000),
+            every=physics.get("every", 1),
+        )
     setup_dict = {
         "dataloader": dataloader,
         "model": model,
